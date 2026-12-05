@@ -49,6 +49,8 @@ fn main() {
         }
     };
     let mut last: Last = None;
+    let mut sink_mute: LastMute = None;
+    let mut source_mute: LastMute = None;
     for line in BufReader::new(compositor).lines() {
         let line = match line {
             Ok(line) => line,
@@ -60,8 +62,8 @@ fn main() {
         let result = match line.as_str() {
             "volume up" => step_volume(&args, &mut last, 1.0),
             "volume down" => step_volume(&args, &mut last, -1.0),
-            "volume mute" => volume(&args, &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], None).map(|()| None),
-            "mic mute" => volume(&args, &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], None).map(|()| None),
+            "volume mute" => toggle_mute(&args, &mut sink_mute, "@DEFAULT_AUDIO_SINK@"),
+            "mic mute" => toggle_mute(&args, &mut source_mute, "@DEFAULT_AUDIO_SOURCE@"),
             "brightness up" => brightness(&args, 1).map(|()| None),
             "brightness down" => brightness(&args, -1).map(|()| None),
             other => Err(format!("not a key: {other:?}")),
@@ -84,10 +86,38 @@ const BURST: Duration = Duration::from_millis(1500);
 /// The volume the last step set, and when.
 type Last = Option<(Instant, f64)>;
 
+/// The mute state the last mute press set, and when.
+type LastMute = Option<(Instant, bool)>;
+
+/// Mute or unmute `target` (the default sink or source), the opposite of what it is now. Like
+/// the volume, a burst of presses toggles from the state the last press set: a Bluetooth sink
+/// reports its mute late, and `wpctl set-mute toggle` flips what it reports, so two quick
+/// presses could both mute (and the second never unmute). Sets the state explicitly.
+fn toggle_mute(args: &Args, last: &mut LastMute, target: &str) -> Result<Option<String>, String> {
+    let (_, reported) = get_volume_of(args, target)?;
+    let base = match *last {
+        Some((at, set)) if at.elapsed() < BURST => set,
+        _ => reported,
+    };
+    let want = !base;
+    volume(args, &["set-mute", target, if want { "1" } else { "0" }], None)?;
+    *last = Some((Instant::now(), want));
+    Ok(Some(format!(
+        "{} -> {} (it said {})",
+        mute_word(base),
+        mute_word(want),
+        mute_word(reported)
+    )))
+}
+
+fn mute_word(muted: bool) -> &'static str {
+    if muted { "muted" } else { "unmuted" }
+}
+
 /// One step up or down of the default sink, as an absolute volume (wpctl's cubic scale, like
 /// `get-volume`), up to 1.0. Says what it started from, what it set and what the sink says.
 fn step_volume(args: &Args, last: &mut Last, direction: f64) -> Result<Option<String>, String> {
-    let reported = get_volume(args)?;
+    let (reported, _) = get_volume_of(args, "@DEFAULT_AUDIO_SINK@")?;
     let base = match *last {
         Some((at, set)) if at.elapsed() < BURST => set,
         _ => reported,
@@ -99,21 +129,29 @@ fn step_volume(args: &Args, last: &mut Last, direction: f64) -> Result<Option<St
     Ok(Some(format!("{base:.2} -> {want:.2} (the sink said {reported:.2})")))
 }
 
-/// The default sink's volume (`wpctl get-volume`: `Volume: 0.45`, maybe `[MUTED]` after it).
-fn get_volume(args: &Args) -> Result<f64, String> {
+/// The volume of `target` and whether it is muted (`wpctl get-volume`: `Volume: 0.45`, then
+/// `[MUTED]` when muted).
+fn get_volume_of(args: &Args, target: &str) -> Result<(f64, bool), String> {
     let wpctl = args.wpctl.as_ref().ok_or("no wpctl")?;
     let out = Command::new(wpctl)
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .args(["get-volume", target])
         .output()
         .map_err(|e| format!("{}: {e}", wpctl.display()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         return Err(format!("wpctl get-volume: {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
-    text.split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| format!("wpctl get-volume: {:?}", text.trim()))
+    parse_get_volume(&text).ok_or_else(|| format!("wpctl get-volume: {:?}", text.trim()))
+}
+
+fn parse_get_volume(text: &str) -> Option<(f64, bool)> {
+    let mut words = text.split_whitespace();
+    if words.next()? != "Volume:" {
+        return None;
+    }
+    let volume = words.next()?.parse().ok()?;
+    let muted = words.any(|w| w == "[MUTED]");
+    Some((volume, muted))
 }
 
 fn volume(args: &Args, wpctl_args: &[&str], step: Option<String>) -> Result<(), String> {
@@ -174,7 +212,16 @@ fn brightness_step(now: u64, max: u64, step: u64, floor: u64, direction: i64) ->
 
 #[cfg(test)]
 mod tests {
-    use super::brightness_step;
+    use super::{brightness_step, parse_get_volume};
+
+    #[test]
+    fn reads_volume_and_mute() {
+        assert_eq!(parse_get_volume("Volume: 0.45\n"), Some((0.45, false)));
+        assert_eq!(parse_get_volume("Volume: 0.60 [MUTED]\n"), Some((0.6, true)));
+        assert_eq!(parse_get_volume("Volume: 1.00 [MUTED]"), Some((1.0, true)));
+        assert_eq!(parse_get_volume("nothing"), None);
+        assert_eq!(parse_get_volume(""), None);
+    }
 
     #[test]
     fn steps_are_exponential() {
