@@ -10,14 +10,15 @@
 //! host, and the relying party must equal it too: no registrable-suffix rule here yet, a
 //! browser behind this door will need one.
 
+use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use drv_fido::wire::{Reply, Request};
-use drv_policy::door::Door as Appd;
+use drv_policy::door::{self, Door as Appd};
 use drv_policy::{AppPolicy, seq};
 use drv_shell::ask::Client as Shell;
 use libwebauthn::UvUpdate;
@@ -52,48 +53,102 @@ pub fn serve(
     );
     let one = Arc::new(Mutex::new(()));
     appd.serve(listener, "drv-fido", move |sock, uid, policy| {
-        let request: Request = match seq::recv(&sock) {
-            Ok((request, _)) => request,
-            Err(err) => {
-                drv_os::say!("drv-fido: {} (uid {uid}): {err}", policy.name);
-                return;
-            }
-        };
-        let outcome = allowed(&policy, request.origin()).and_then(|()| {
-            let _one = match one.try_lock() {
-                Ok(one) => one,
-                Err(TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(TryLockError::WouldBlock) => {
-                    drv_os::say!(
-                        "drv-fido: {} (uid {uid}): waiting for the ceremony in progress",
-                        policy.name
-                    );
-                    one.lock().unwrap_or_else(|p| p.into_inner())
-                }
-            };
-            if hung_up(&sock) {
-                return Err("the app hung up while waiting".to_owned());
-            }
-            runtime.block_on(ceremony(
-                &request,
-                &policy.name,
-                uid,
-                &shell,
-                psl.as_deref(),
-                &sock,
-            ))
-        });
-        let reply = match outcome {
-            Ok(json) => Reply::Credential { json },
-            Err(reason) => {
-                drv_os::say!("drv-fido: {} (uid {uid}): {reason}", policy.name);
-                Reply::Failed { reason }
-            }
-        };
-        if let Err(err) = seq::send(&sock, &reply, &[]) {
-            drv_os::say!("drv-fido: {} (uid {uid}): answering: {err}", policy.name);
-        }
+        handle_connection(sock, uid, &policy, &one, &runtime, &shell, psl.as_deref());
     })
+}
+
+/// Accepts forever in `sys-vault` VM mode (`AF_VSOCK` or `AF_UNIX` `SOCK_STREAM`). Each
+/// connection starts with a newline-terminated JSON [`drv_policy::door::VaultPeer`] header
+/// sent by Dom0 `drv-vmd`, followed by one length-prefixed postcard [`Request`].
+pub fn serve_vault(
+    mut accept: impl FnMut() -> std::io::Result<OwnedFd>,
+    shell: Arc<Shell>,
+    psl: Option<Arc<dyn PublicSuffixList>>,
+) -> std::io::Result<()> {
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()?,
+    );
+    let one = Arc::new(Mutex::new(()));
+    loop {
+        let sock = accept()?;
+        let (one, runtime, shell, psl) =
+            (one.clone(), runtime.clone(), shell.clone(), psl.clone());
+        std::thread::spawn(move || {
+            handle_vault_connection(sock, &one, &runtime, &shell, psl.as_deref());
+        });
+    }
+}
+
+fn handle_vault_connection(
+    sock: OwnedFd,
+    one: &Mutex<()>,
+    runtime: &tokio::runtime::Runtime,
+    shell: &Arc<Shell>,
+    psl: Option<&dyn PublicSuffixList>,
+) {
+    let (uid, policy) = match door::read_vault_peer(&sock) {
+        Ok(peer) => peer,
+        Err(err) => {
+            drv_os::say!("drv-fido: invalid vault peer header: {err}");
+            return;
+        }
+    };
+    handle_connection(sock, uid, &policy, one, runtime, shell, psl);
+}
+
+fn handle_connection(
+    sock: OwnedFd,
+    uid: u32,
+    policy: &AppPolicy,
+    one: &Mutex<()>,
+    runtime: &tokio::runtime::Runtime,
+    shell: &Arc<Shell>,
+    psl: Option<&dyn PublicSuffixList>,
+) {
+    let request: Request = match seq::recv(&sock) {
+        Ok((request, _)) => request,
+        Err(err) => {
+            drv_os::say!("drv-fido: {} (uid {uid}): {err}", policy.name);
+            return;
+        }
+    };
+    let outcome = allowed(policy, request.origin()).and_then(|()| {
+        let _one = match one.try_lock() {
+            Ok(one) => one,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                drv_os::say!(
+                    "drv-fido: {} (uid {uid}): waiting for the ceremony in progress",
+                    policy.name
+                );
+                one.lock().unwrap_or_else(|p| p.into_inner())
+            }
+        };
+        if hung_up(&sock) {
+            return Err("the app hung up while waiting".to_owned());
+        }
+        runtime.block_on(ceremony(
+            &request,
+            &policy.name,
+            uid,
+            shell,
+            psl,
+            &sock,
+        ))
+    });
+    let reply = match outcome {
+        Ok(json) => Reply::Credential { json },
+        Err(reason) => {
+            drv_os::say!("drv-fido: {} (uid {uid}): {reason}", policy.name);
+            Reply::Failed { reason }
+        }
+    };
+    if let Err(err) = seq::send(&sock, &reply, &[]) {
+        drv_os::say!("drv-fido: {} (uid {uid}): answering: {err}", policy.name);
+    }
 }
 
 /// Whether the app closed its end while its request waited its turn.
@@ -285,7 +340,7 @@ async fn ceremony(
     // The app gone: one blocking read on its socket ends when it closes (or when we answer
     // and close it ourselves, when the cancel goes nowhere).
     let hangup = {
-        let mut sock = UnixStream::from(sock.try_clone().map_err(|e| format!("dup: {e}"))?);
+        let mut sock = File::from(sock.try_clone().map_err(|e| format!("dup: {e}"))?);
         let (app, handle) = (app.to_owned(), handle);
         tokio::spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
@@ -515,9 +570,15 @@ async fn prompt(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
     use drv_policy::AppPolicy;
 
-    use super::{OwnedFd, UnixStream, allowed, hung_up, relying_party};
+    use super::{
+        Mutex, OwnedFd, Reply, Request, Shell, UnixListener, allowed, handle_vault_connection,
+        hung_up, relying_party, seq,
+    };
 
     #[test]
     fn app_ids_become_reversed_hosts() {
@@ -567,5 +628,73 @@ mod tests {
         assert!(allowed(&policy, "app:dev.rho.Other").is_err());
         policy.fido = vec!["app:dev.rho.Gui".to_owned()];
         assert!(allowed(&policy, "https://login.example.com").is_err());
+    }
+
+    #[test]
+    fn vault_unix_listen_reads_header_and_enforces_fido_origins_over_stream() {
+        let dir = std::env::temp_dir().join(format!("drv-fido-vault-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("fido.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (shell_client_fd, shell_server_fd) = seq::stream_pair().unwrap();
+        let shell_server = std::thread::spawn(move || {
+            let (hello, _) = seq::recv::<drv_shell::ask::Request>(&shell_server_fd).unwrap();
+            assert!(matches!(hello, drv_shell::ask::Request::Hello { .. }));
+            seq::send(
+                &shell_server_fd,
+                &drv_shell::ask::Response::Hello {
+                    version: drv_shell::ask::VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+            shell_server_fd
+        });
+        let shell = Shell::start(shell_client_fd, "drv-fido-test").unwrap();
+        std::mem::forget(shell_server.join().unwrap());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let one = Mutex::new(());
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_vault_connection(OwnedFd::from(stream), &one, &rt, &shell, None);
+        });
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client
+            .write_all(
+                b"{\"uid\":100103,\"app\":\"browser\",\"agent\":false,\"fido\":[\"https://allowed.example\"]}\n",
+            )
+            .unwrap();
+        seq::send(
+            &client,
+            &Request::Get {
+                origin: "https://denied.example".to_owned(),
+                public_key: "{}".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+
+        let (reply, fds): (Reply, _) = seq::recv(&client).unwrap();
+        assert!(fds.is_empty());
+        match reply {
+            Reply::Failed { reason } => {
+                assert!(
+                    reason.contains("https://denied.example is not an origin of this app"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Reply::Failed, got {other:?}"),
+        }
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

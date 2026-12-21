@@ -302,6 +302,10 @@ pub mod env {
     pub const APPD_SOCKET: &str = "DRV_APPD_SOCKET";
     /// Path the compositor listens on for apps (absolute; apps get it as `WAYLAND_DISPLAY`).
     pub const APPS_SOCKET: &str = "DRV_APPS_SOCKET";
+    /// Path of drv-vmd's control socket (drv 2.0).
+    pub const VMD_SOCK: &str = "DRV2_VMD_SOCK";
+    /// Default path of drv-vmd's control socket (drv 2.0).
+    pub const DEFAULT_VMD_SOCK: &str = "/run/drv2/vmd.sock";
 }
 
 #[cfg(test)]

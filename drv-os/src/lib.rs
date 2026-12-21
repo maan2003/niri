@@ -8,6 +8,7 @@ pub mod mounts;
 pub mod root;
 pub mod seccomp;
 pub mod userns;
+pub mod vsock;
 
 use std::ffi::CString;
 use std::io;

@@ -14,10 +14,12 @@ mod vmd;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,7 +134,7 @@ impl Menu {
 
 // ---------------------------------------------------------------- the prompts
 
-/// Who asked, and gets the answer: ids are theirs, so they only mean something per wire.
+/// Who asked, and gets the answer: ids are theirs, so they only mean something per peer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wire {
     Cast,
@@ -150,8 +152,31 @@ impl Wire {
     }
 }
 
+/// Either a fixed supervisor socketpair (`Fixed`) or an accepted `SOCK_STREAM` ask
+/// connection from `sys-vault` (`Conn`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AskPeer {
+    Fixed(Wire),
+    Conn { wire: Wire, conn: u64 },
+}
+
+impl AskPeer {
+    fn wire(self) -> Wire {
+        match self {
+            AskPeer::Fixed(w) | AskPeer::Conn { wire: w, .. } => w,
+        }
+    }
+}
+
+/// Messages from accepted `agent-ask` / `fido-ask` listener connections (drv 2.0).
+enum AskEvent {
+    New { conn: u64, out: OwnedFd },
+    Request { peer: AskPeer, req: Request },
+    Gone { peer: AskPeer, conn: u64 },
+}
+
 struct Pending {
-    wire: Wire,
+    peer: AskPeer,
     id: u64,
     app: String,
     uid: u32,
@@ -245,8 +270,9 @@ struct App {
     lock: Lock,
     menu: Menu,
     cast: OwnedFd,
-    agent: OwnedFd,
-    fido: OwnedFd,
+    agent: Option<OwnedFd>,
+    fido: Option<OwnedFd>,
+    ask_conns: HashMap<u64, OwnedFd>,
     queue: VecDeque<Pending>,
     dialog: Option<Dialog>,
     notes: Notes,
@@ -259,17 +285,21 @@ impl App {
         !self.lock.surfaces.is_empty()
     }
 
-    fn wire(&self, wire: Wire) -> &OwnedFd {
-        match wire {
-            Wire::Cast => &self.cast,
-            Wire::Agent => &self.agent,
-            Wire::Fido => &self.fido,
+    fn peer_fd(&self, peer: AskPeer) -> Option<&OwnedFd> {
+        match peer {
+            AskPeer::Fixed(Wire::Cast) => Some(&self.cast),
+            AskPeer::Fixed(Wire::Agent) => self.agent.as_ref(),
+            AskPeer::Fixed(Wire::Fido) => self.fido.as_ref(),
+            AskPeer::Conn { conn, .. } => self.ask_conns.get(&conn),
         }
     }
 
-    fn reply(&self, wire: Wire, resp: Response) {
-        if let Err(err) = seq::send(self.wire(wire), &resp, &[]) {
-            drv_os::say!("drv-shell: to {}: {err}", wire.name());
+    fn reply(&self, peer: AskPeer, resp: Response) {
+        let Some(sock) = self.peer_fd(peer) else {
+            return;
+        };
+        if let Err(err) = seq::send(sock, &resp, &[]) {
+            drv_os::say!("drv-shell: to {}: {err}", peer.wire().name());
         }
     }
 
@@ -533,48 +563,65 @@ impl App {
 
     // ------------------------------------------------------------ prompts
 
-    fn on_ask(&mut self, qh: &QueueHandle<Self>, wire: Wire, req: Request) {
+    fn on_ask_event(&mut self, qh: &QueueHandle<Self>, ev: AskEvent) {
+        match ev {
+            AskEvent::New { conn, out } => {
+                self.ask_conns.insert(conn, out);
+            }
+            AskEvent::Request { peer, req } => self.on_ask(qh, peer, req),
+            AskEvent::Gone { peer, conn } => {
+                self.ask_conns.remove(&conn);
+                self.queue.retain(|p| p.peer != peer);
+                if self.dialog.as_ref().is_some_and(|d| d.req.peer == peer) {
+                    self.dialog = None;
+                    self.next(qh);
+                }
+            }
+        }
+    }
+
+    fn on_ask(&mut self, qh: &QueueHandle<Self>, peer: AskPeer, req: Request) {
         match req {
             Request::Hello { version } => {
                 if version != ask::VERSION {
                     drv_os::say!(
                         "drv-shell: {} speaks version {version}, we speak {}",
-                        wire.name(),
+                        peer.wire().name(),
                         ask::VERSION
                     );
                 }
-                self.reply(wire, Response::Hello { version: ask::VERSION });
+                self.reply(peer, Response::Hello { version: ask::VERSION });
             }
             Request::Confirm { id, app, uid, what, note } => {
                 let kind = What::Confirm { note };
-                self.enqueue(qh, Pending { wire, id, app, uid, what, kind });
+                self.enqueue(qh, Pending { peer, id, app, uid, what, kind });
             }
             Request::Secret { id, app, uid, what, prompt } => {
                 let kind = What::Secret { prompt };
-                self.enqueue(qh, Pending { wire, id, app, uid, what, kind });
+                self.enqueue(qh, Pending { peer, id, app, uid, what, kind });
             }
             Request::Touch { id, app, uid, what, prompt } => {
                 let kind = What::Touch { prompt };
-                self.enqueue(qh, Pending { wire, id, app, uid, what, kind });
+                self.enqueue(qh, Pending { peer, id, app, uid, what, kind });
             }
             Request::Pick { id, app, uid, what, note, choices } => {
                 // The same id again: the list changed.
-                if let Some(d) = self.dialog.as_mut().filter(|d| d.req.id == id && d.req.wire == wire) {
+                if let Some(d) = self.dialog.as_mut().filter(|d| d.req.id == id && d.req.peer == peer) {
                     d.req.kind = What::Pick { note, choices };
                     d.reset_selection();
                     self.draw_dialog();
                     return;
                 }
-                if let Some(p) = self.queue.iter_mut().find(|p| p.id == id && p.wire == wire) {
+                if let Some(p) = self.queue.iter_mut().find(|p| p.id == id && p.peer == peer) {
                     p.kind = What::Pick { note, choices };
                     return;
                 }
                 let kind = What::Pick { note, choices };
-                self.enqueue(qh, Pending { wire, id, app, uid, what, kind });
+                self.enqueue(qh, Pending { peer, id, app, uid, what, kind });
             }
             Request::Cancel { id } => {
-                self.queue.retain(|p| !(p.id == id && p.wire == wire));
-                if self.dialog.as_ref().is_some_and(|d| d.req.id == id && d.req.wire == wire) {
+                self.queue.retain(|p| !(p.id == id && p.peer == peer));
+                if self.dialog.as_ref().is_some_and(|d| d.req.id == id && d.req.peer == peer) {
                     self.dialog = None;
                     self.next(qh);
                 }
@@ -621,7 +668,7 @@ impl App {
 
     fn finish(&mut self, qh: &QueueHandle<Self>, resp: Response) {
         if let Some(d) = self.dialog.take() {
-            self.reply(d.req.wire, resp);
+            self.reply(d.req.peer, resp);
         }
         self.next(qh);
     }
@@ -639,7 +686,7 @@ impl App {
                     return;
                 }
                 let secret = std::mem::take(&mut d.typed);
-                drv_os::say!("drv-shell: {} (uid {}): the secret goes to {}", d.req.app, d.req.uid, d.req.wire.name());
+                drv_os::say!("drv-shell: {} (uid {}): the secret goes to {}", d.req.app, d.req.uid, d.req.peer.wire().name());
                 self.finish(qh, Response::Secret { id, secret });
             }
             What::Touch { .. } => {}
@@ -1018,7 +1065,7 @@ impl LayerShellHandler for App {
         } else if self.dialog.as_ref().is_some_and(|d| d.layer.wl_surface() == surface) {
             // The compositor took it down: the asker hears a refusal.
             let d = self.dialog.take().unwrap();
-            self.reply(d.req.wire, Response::Cancelled { id: d.req.id });
+            self.reply(d.req.peer, Response::Cancelled { id: d.req.id });
             self.next(qh);
         }
     }
@@ -1132,44 +1179,194 @@ fn serve_notify_vmd(vmd: VmdClient, listener: UnixListener, tx: Sender<Event>) -
     }
 }
 
-fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<Option<PathBuf>, String>
+const ENV_AGENT_ASK_SOCK: &str = "DRV2_AGENT_ASK_SOCK";
+const ENV_FIDO_ASK_SOCK: &str = "DRV2_FIDO_ASK_SOCK";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShellArgs {
+    vmd_sock: Option<PathBuf>,
+    agent_ask_sock: Option<PathBuf>,
+    fido_ask_sock: Option<PathBuf>,
+}
+
+fn parse_shell_args<I>(
+    args: I,
+    env_vmd: Option<OsString>,
+    env_agent_ask: Option<OsString>,
+    env_fido_ask: Option<OsString>,
+) -> Result<ShellArgs, String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut cli_sock: Option<PathBuf> = None;
+    let mut cli_vmd: Option<PathBuf> = None;
+    let mut cli_agent_ask: Option<PathBuf> = None;
+    let mut cli_fido_ask: Option<PathBuf> = None;
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
-        if arg == "--vmd-sock" {
-            let val = iter
-                .next()
+        let take_val = |flag: &str, iter: &mut std::iter::Skip<I::IntoIter>| -> Result<PathBuf, String> {
+            iter.next()
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| "--vmd-sock requires a socket path".to_owned())?;
-            cli_sock = Some(PathBuf::from(val));
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{flag} requires a socket path"))
+        };
+        if arg == "--vmd-sock" {
+            cli_vmd = Some(take_val("--vmd-sock", &mut iter)?);
+        } else if arg == "--agent-ask-sock" {
+            cli_agent_ask = Some(take_val("--agent-ask-sock", &mut iter)?);
+        } else if arg == "--fido-ask-sock" {
+            cli_fido_ask = Some(take_val("--fido-ask-sock", &mut iter)?);
         } else if let Some(s) = arg.to_str()
             && let Some(val) = s.strip_prefix("--vmd-sock=")
         {
             if val.is_empty() {
                 return Err("--vmd-sock requires a socket path".to_owned());
             }
-            cli_sock = Some(PathBuf::from(val));
+            cli_vmd = Some(PathBuf::from(val));
+        } else if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--agent-ask-sock=")
+        {
+            if val.is_empty() {
+                return Err("--agent-ask-sock requires a socket path".to_owned());
+            }
+            cli_agent_ask = Some(PathBuf::from(val));
+        } else if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--fido-ask-sock=")
+        {
+            if val.is_empty() {
+                return Err("--fido-ask-sock requires a socket path".to_owned());
+            }
+            cli_fido_ask = Some(PathBuf::from(val));
         } else {
             return Err(format!("unknown argument {arg:?}"));
         }
     }
-    Ok(cli_sock.or_else(|| env_val.filter(|v| !v.is_empty()).map(PathBuf::from)))
+    let non_empty = |v: Option<OsString>| v.filter(|x| !x.is_empty()).map(PathBuf::from);
+    Ok(ShellArgs {
+        vmd_sock: cli_vmd.or_else(|| non_empty(env_vmd)),
+        agent_ask_sock: cli_agent_ask.or_else(|| non_empty(env_agent_ask)),
+        fido_ask_sock: cli_fido_ask.or_else(|| non_empty(env_fido_ask)),
+    })
+}
+
+#[cfg(test)]
+fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<Option<PathBuf>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    parse_shell_args(args, env_val, None, None).map(|a| a.vmd_sock)
+}
+
+fn bind_ask_listener(path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(path);
+    let listener =
+        UnixListener::bind(path).map_err(|e| format!("listen on {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+    Ok(listener)
+}
+
+static NEXT_ASK_CONN: AtomicU64 = AtomicU64::new(1);
+
+fn serve_ask_listener(wire: Wire, listener: UnixListener, tx: Sender<AskEvent>) {
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(err) => {
+                drv_os::say!("drv-shell: {} ask accept: {err}", wire.name());
+                continue;
+            }
+        };
+        let sock = OwnedFd::from(stream);
+        let out = match sock.try_clone() {
+            Ok(out) => out,
+            Err(err) => {
+                drv_os::say!("drv-shell: {} ask dup: {err}", wire.name());
+                continue;
+            }
+        };
+        let conn = NEXT_ASK_CONN.fetch_add(1, Ordering::Relaxed);
+        let peer = AskPeer::Conn { wire, conn };
+        if tx.send(AskEvent::New { conn, out }).is_err() {
+            return;
+        }
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                match seq::recv::<Request>(&sock) {
+                    Ok((req, _)) => {
+                        if tx.send(AskEvent::Request { peer, req }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if err.kind() != io::ErrorKind::UnexpectedEof {
+                            drv_os::say!("drv-shell: {} ask: {err}", wire.name());
+                        }
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(AskEvent::Gone { peer, conn });
+        });
+    }
 }
 
 fn run() -> Result<(), String> {
-    let vmd_sock = parse_vmd_sock(std::env::args_os(), std::env::var_os(vmd::ENV_VMD_SOCK))?;
+    let cli = parse_shell_args(
+        std::env::args_os(),
+        std::env::var_os(vmd::ENV_VMD_SOCK),
+        std::env::var_os(ENV_AGENT_ASK_SOCK),
+        std::env::var_os(ENV_FIDO_ASK_SOCK),
+    )?;
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
     let wayland = fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string())?;
     let auth = fds.socket("auth", Kind::SeqPacket).map_err(|e| e.to_string())?;
     let poke = fds.socket("poke", Kind::Stream).map_err(|e| e.to_string())?;
     let cast = fds.socket("cast", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let agent = fds.socket("agent", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let fido = fds.socket("fido", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let listener = fds.listener_of("listener", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let (launcher, notify_auth) = match vmd_sock {
+
+    let agent = if fds.has("agent") {
+        Some(fds.socket("agent", Kind::SeqPacket).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let fido = if fds.has("fido") {
+        Some(fds.socket("fido", Kind::SeqPacket).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let mut ask_listeners: Vec<(Wire, UnixListener)> = Vec::new();
+    if fds.has("agent-ask") {
+        let l = fds.listener_any("agent-ask").map_err(|e| e.to_string())?;
+        ask_listeners.push((Wire::Agent, l));
+    } else if let Some(path) = &cli.agent_ask_sock {
+        ask_listeners.push((Wire::Agent, bind_ask_listener(path)?));
+    } else if agent.is_none() && cli.vmd_sock.is_none() {
+        return Err(
+            fds.socket("agent", Kind::SeqPacket)
+                .unwrap_err()
+                .to_string(),
+        );
+    }
+
+    if fds.has("fido-ask") {
+        let l = fds.listener_any("fido-ask").map_err(|e| e.to_string())?;
+        ask_listeners.push((Wire::Fido, l));
+    } else if let Some(path) = &cli.fido_ask_sock {
+        ask_listeners.push((Wire::Fido, bind_ask_listener(path)?));
+    } else if fido.is_none() && cli.vmd_sock.is_none() {
+        return Err(
+            fds.socket("fido", Kind::SeqPacket)
+                .unwrap_err()
+                .to_string(),
+        );
+    }
+
+    let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
+    let (launcher, notify_auth) = match cli.vmd_sock {
         Some(sock) => (
             Launcher::Vmd(sock.clone()),
             NotifyAuth::Vmd(VmdClient::new(sock)),
@@ -1192,8 +1389,14 @@ fn run() -> Result<(), String> {
     let ui = drv_ui::ui!(&globals, &qh)?;
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell: {e}"))?;
     let cast_out = cast.try_clone().map_err(|e| format!("dup: {e}"))?;
-    let agent_out = agent.try_clone().map_err(|e| format!("dup: {e}"))?;
-    let fido_out = fido.try_clone().map_err(|e| format!("dup: {e}"))?;
+    let agent_out = agent
+        .as_ref()
+        .map(|s| s.try_clone().map_err(|e| format!("dup: {e}")))
+        .transpose()?;
+    let fido_out = fido
+        .as_ref()
+        .map(|s| s.try_clone().map_err(|e| format!("dup: {e}")))
+        .transpose()?;
     let mut app = App {
         lock: Lock {
             state: SessionLockState::new(&globals, &qh),
@@ -1218,6 +1421,7 @@ fn run() -> Result<(), String> {
         cast: cast_out,
         agent: agent_out,
         fido: fido_out,
+        ask_conns: HashMap::new(),
         queue: VecDeque::new(),
         dialog: None,
         notes: Notes {
@@ -1251,7 +1455,14 @@ fn run() -> Result<(), String> {
             },
         )
         .map_err(|e| format!("event loop: {e}"))?;
-    for (wire, sock) in [(Wire::Cast, cast), (Wire::Agent, agent), (Wire::Fido, fido)] {
+    let mut fixed_wires = vec![(Wire::Cast, cast)];
+    if let Some(agent) = agent {
+        fixed_wires.push((Wire::Agent, agent));
+    }
+    if let Some(fido) = fido {
+        fixed_wires.push((Wire::Fido, fido));
+    }
+    for (wire, sock) in fixed_wires {
         let wire_qh = qh.clone();
         event_loop
             .handle()
@@ -1259,13 +1470,29 @@ fn run() -> Result<(), String> {
                 Generic::new(sock, Interest::READ, Mode::Level),
                 move |_, sock, app: &mut App| match seq::recv::<Request>(&*sock) {
                     Ok((req, _)) => {
-                        app.on_ask(&wire_qh, wire, req);
+                        app.on_ask(&wire_qh, AskPeer::Fixed(wire), req);
                         Ok(PostAction::Continue)
                     }
                     Err(err) => Err(io::Error::other(format!("{}: {err}", wire.name()))),
                 },
             )
             .map_err(|e| format!("event loop: {e}"))?;
+    }
+    if !ask_listeners.is_empty() {
+        let (ask_tx, ask_rx) = channel::channel::<AskEvent>();
+        let ask_qh = qh.clone();
+        event_loop
+            .handle()
+            .insert_source(ask_rx, move |ev, _, app: &mut App| {
+                if let channel::Event::Msg(ev) = ev {
+                    app.on_ask_event(&ask_qh, ev);
+                }
+            })
+            .map_err(|e| format!("event loop: {e}"))?;
+        for (wire, ask_listener) in ask_listeners {
+            let ask_tx = ask_tx.clone();
+            std::thread::spawn(move || serve_ask_listener(wire, ask_listener, ask_tx));
+        }
     }
     let (tx, rx) = channel::channel::<Event>();
     let notes_qh = qh.clone();
@@ -1354,5 +1581,30 @@ mod tests {
         );
         assert!(parse_vmd_sock(args(&["drv-shell", "--vmd-sock"]), None).is_err());
         assert!(parse_vmd_sock(args(&["drv-shell", "--bogus"]), None).is_err());
+    }
+
+    #[test]
+    fn parse_shell_args_handles_ask_sockets() {
+        let args = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
+        let parsed = parse_shell_args(
+            args(&[
+                "drv-shell",
+                "--vmd-sock",
+                "/run/drv2/vmd.sock",
+                "--agent-ask-sock=/run/drv/agent-ask.sock",
+            ]),
+            None,
+            None,
+            Some(OsString::from("/run/drv/fido-ask.sock")),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            ShellArgs {
+                vmd_sock: Some(PathBuf::from("/run/drv2/vmd.sock")),
+                agent_ask_sock: Some(PathBuf::from("/run/drv/agent-ask.sock")),
+                fido_ask_sock: Some(PathBuf::from("/run/drv/fido-ask.sock")),
+            }
+        );
     }
 }

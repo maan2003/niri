@@ -659,7 +659,7 @@ fn run() -> Result<(), String> {
     let wayland = fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string())?;
     let has_fuse_fd = fds.leftover().contains(&"fuse");
     let mode = resolve_mode(args.mode, env_mode.as_deref(), has_fuse_fd, vmd_sock.is_some())?;
-    let listener = fds.listener_of("listener", Kind::SeqPacket).map_err(|e| e.to_string())?;
+    let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
 
     let grants = match mode {
         FilesMode::Fuse => {

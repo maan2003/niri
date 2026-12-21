@@ -281,3 +281,49 @@ mod client {
 }
 #[cfg(feature = "client")]
 pub use client::{Asked, Client, Touching};
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::*;
+    use drv_policy::seq;
+
+    #[test]
+    fn client_roundtrips_over_sock_stream() {
+        let (client_fd, server_fd) = seq::stream_pair().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (hello, _) = seq::recv::<Request>(&server_fd).unwrap();
+            assert!(matches!(hello, Request::Hello { version } if version == VERSION));
+            seq::send(&server_fd, &Response::Hello { version: VERSION }, &[]).unwrap();
+
+            let (req, _) = seq::recv::<Request>(&server_fd).unwrap();
+            let id = match req {
+                Request::Secret { id, app, uid, .. } => {
+                    assert_eq!(app, "terminal");
+                    assert_eq!(uid, 100103);
+                    id
+                }
+                other => panic!("unexpected request: {other:?}"),
+            };
+            seq::send(
+                &server_fd,
+                &Response::Secret {
+                    id,
+                    secret: "123456".to_owned(),
+                },
+                &[],
+            )
+            .unwrap();
+            server_fd
+        });
+
+        let client = Client::start(client_fd, "test-ask").unwrap();
+        let pin = client
+            .pin("terminal", 100103, "use your security key", "Enter PIN")
+            .unwrap();
+        assert_eq!(pin.as_deref(), Some("123456"));
+        // Keep server_fd open for the lifetime of the test binary so Client's background
+        // reader thread does not observe EOF and call process::exit(1).
+        std::mem::forget(server.join().unwrap());
+    }
+}

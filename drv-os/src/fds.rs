@@ -113,12 +113,16 @@ fn take_inner() -> io::Result<Fds> {
 }
 
 impl Fds {
-    /// A connected unix socket of `kind`. Whatever else it turns out to be is refused, and
-    /// the fd is closed.
+    /// Whether an fd named `name` is still available to be taken.
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// A connected unix socket of `kind`. Does not consume the fd if its type does not match.
     pub fn socket(&mut self, name: &str, kind: Kind) -> io::Result<OwnedFd> {
-        let fd = self.remove(name)?;
-        check_unix(&fd, name, Some(kind.socket_type()), false)?;
-        Ok(fd)
+        let fd = self.get(name)?;
+        check_unix(fd, name, &[kind.socket_type()], false)?;
+        self.remove(name)
     }
 
     /// Whatever fd was handed over under `name`, for what is not a socket (a device the
@@ -133,10 +137,29 @@ impl Fds {
     }
 
     /// A listening unix socket of `kind`. `std` accepts on it whatever the kind is.
+    /// Does not consume the fd if its type does not match.
     pub fn listener_of(&mut self, name: &str, kind: Kind) -> io::Result<UnixListener> {
+        let fd = self.get(name)?;
+        check_unix(fd, name, &[kind.socket_type()], true)?;
         let fd = self.remove(name)?;
-        check_unix(&fd, name, Some(kind.socket_type()), true)?;
         Ok(UnixListener::from(fd))
+    }
+
+    /// A listening unix socket of either `Stream` or `SeqPacket`.
+    pub fn listener_any(&mut self, name: &str) -> io::Result<UnixListener> {
+        let fd = self.get(name)?;
+        check_unix(fd, name, &[SocketType::STREAM, SocketType::SEQPACKET], true)?;
+        let fd = self.remove(name)?;
+        Ok(UnixListener::from(fd))
+    }
+
+    fn get(&self, name: &str) -> io::Result<&OwnedFd> {
+        self.0.get(name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no fd named {name:?} was handed to us (we run under drv-supervisor)"),
+            )
+        })
     }
 
     fn remove(&mut self, name: &str) -> io::Result<OwnedFd> {
@@ -161,7 +184,7 @@ impl Fds {
 fn check_unix(
     fd: &OwnedFd,
     name: &str,
-    kind: Option<SocketType>,
+    allowed_kinds: &[SocketType],
     listening: bool,
 ) -> io::Result<()> {
     use rustix::net::sockopt;
@@ -170,12 +193,12 @@ fn check_unix(
     if domain != AddressFamily::UNIX {
         return Err(invalid(format!("{name} is not a unix socket")));
     }
-    if let Some(kind) = kind {
+    if !allowed_kinds.is_empty() {
         let actual =
             sockopt::socket_type(fd).map_err(|e| invalid(format!("{name}: SO_TYPE: {e}")))?;
-        if actual != kind {
+        if !allowed_kinds.contains(&actual) {
             return Err(invalid(format!(
-                "{name} is a {actual:?} socket, expected {kind:?}"
+                "{name} is a {actual:?} socket, expected one of {allowed_kinds:?}"
             )));
         }
     }
@@ -249,11 +272,49 @@ mod tests {
     #[test]
     fn pairs_are_what_they_say() {
         let (a, _b) = stream_pair().unwrap();
-        check_unix(&a, "a", Some(SocketType::STREAM), false).unwrap();
-        assert!(check_unix(&a, "a", Some(SocketType::SEQPACKET), false).is_err());
-        assert!(check_unix(&a, "a", Some(SocketType::STREAM), true).is_err());
+        check_unix(&a, "a", &[SocketType::STREAM], false).unwrap();
+        assert!(check_unix(&a, "a", &[SocketType::SEQPACKET], false).is_err());
+        assert!(check_unix(&a, "a", &[SocketType::STREAM], true).is_err());
         let (c, _d) = seqpacket_pair().unwrap();
-        check_unix(&c, "c", Some(SocketType::SEQPACKET), false).unwrap();
+        check_unix(&c, "c", &[SocketType::SEQPACKET], false).unwrap();
+    }
+
+    #[test]
+    fn listener_of_preserves_fd_on_kind_mismatch_and_listener_any_accepts_both() {
+        let dir = std::env::temp_dir().join(format!("drv-os-fds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stream_path = dir.join("stream.sock");
+        let seq_path = dir.join("seq.sock");
+        let _ = std::fs::remove_file(&stream_path);
+        let _ = std::fs::remove_file(&seq_path);
+
+        let stream_listener = UnixListener::bind(&stream_path).unwrap();
+        let seq_sock = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&seq_sock, &rustix::net::SocketAddrUnix::new(&seq_path).unwrap())
+            .unwrap();
+        rustix::net::listen(&seq_sock, 8).unwrap();
+
+        let mut fds = Fds(BTreeMap::from([
+            ("s".to_owned(), OwnedFd::from(stream_listener)),
+            ("q".to_owned(), seq_sock),
+        ]));
+        assert!(fds.has("s"));
+        assert!(fds.listener_of("s", Kind::SeqPacket).is_err());
+        assert!(fds.has("s"));
+        assert!(fds.listener_any("s").is_ok());
+        assert!(!fds.has("s"));
+
+        assert!(fds.listener_of("q", Kind::Stream).is_err());
+        assert!(fds.has("q"));
+        assert!(fds.listener_any("q").is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

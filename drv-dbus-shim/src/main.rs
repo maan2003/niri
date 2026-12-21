@@ -71,9 +71,12 @@ struct Args {
     /// drv-shell's notification socket.
     #[arg(long, default_value = drv_shell::notify::SOCKET)]
     notify: PathBuf,
-    /// drv-appd's public socket, for OpenURI.
+    /// drv-appd's public socket, for OpenURI (drv 1.0).
     #[arg(long, env = "DRV_APPD_SOCKET", default_value = "/run/drv/appd.sock")]
     appd: PathBuf,
+    /// drv-vmd's control socket, for OpenURI (drv 2.0).
+    #[arg(long, env = "DRV2_VMD_SOCK")]
+    vmd_sock: Option<PathBuf>,
     /// drv-fido's door.
     #[arg(long, default_value = drv_fido::wire::SOCKET)]
     fido: PathBuf,
@@ -110,7 +113,14 @@ fn run(args: Args) -> anyhow::Result<()> {
 
     let shim = Arc::new(Shim {
         bus,
-        paths: Paths { files: args.files, cast: args.cast, notify: args.notify, appd: args.appd, fido: args.fido },
+        paths: Paths {
+            files: args.files,
+            cast: args.cast,
+            notify: args.notify,
+            appd: args.appd,
+            vmd_sock: args.vmd_sock,
+            fido: args.fido,
+        },
         edits: args.edits,
         files: OnceLock::new(),
         cast: OnceLock::new(),
@@ -138,9 +148,17 @@ fn run(args: Args) -> anyhow::Result<()> {
 }
 
 fn connect(path: &Path) -> anyhow::Result<OwnedFd> {
+    use rustix::io::Errno;
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let addr = SocketAddrUnix::new(path)?;
+    let stream = rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+    match rustix::net::connect(&stream, &addr) {
+        Ok(()) => return Ok(stream),
+        Err(Errno::PROTOTYPE | Errno::CONNREFUSED) => {}
+        Err(err) => return Err(anyhow::Error::from(err)).with_context(|| path.display().to_string()),
+    }
     let sock = rustix::net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
-    rustix::net::connect(&sock, &SocketAddrUnix::new(path)?).with_context(|| path.display().to_string())?;
+    rustix::net::connect(&sock, &addr).with_context(|| path.display().to_string())?;
     Ok(sock)
 }
 
@@ -299,6 +317,7 @@ struct Paths {
     cast: PathBuf,
     notify: PathBuf,
     appd: PathBuf,
+    vmd_sock: Option<PathBuf>,
     fido: PathBuf,
 }
 
@@ -938,16 +957,39 @@ impl Shim {
         self.bus.send(&Message::method_return(hdr)?.build(&ObjectPath::try_from(handle.as_str())?)?)?;
         let shim = self.clone();
         std::thread::spawn(move || {
-            let opened = PolicyClient::connect(shim.paths.appd.clone())
-                .and_then(|mut appd| appd.open(uri.clone(), token));
-            let code = match opened {
-                Ok(uid) => {
-                    drv_os::say!("drv-dbus-shim: {uri:?} opens as uid {uid}");
-                    0
+            let vmd_path = shim.paths.vmd_sock.clone().or_else(|| {
+                let default = Path::new("/run/drv/vmd.sock");
+                if default.exists() {
+                    Some(default.to_path_buf())
+                } else if shim.paths.appd.file_name().is_some_and(|n| n == "vmd.sock") {
+                    Some(shim.paths.appd.clone())
+                } else {
+                    None
                 }
-                Err(err) => {
-                    drv_os::say!("drv-dbus-shim: OpenURI: {err}");
-                    2
+            });
+            let code = if let Some(vmd) = vmd_path {
+                match drv_policy::door::vmd_open_uri(&vmd, &uri) {
+                    Ok(()) => {
+                        drv_os::say!("drv-dbus-shim: {uri:?} opened via drv-vmd");
+                        0
+                    }
+                    Err(err) => {
+                        drv_os::say!("drv-dbus-shim: OpenURI via drv-vmd: {err}");
+                        2
+                    }
+                }
+            } else {
+                let opened = PolicyClient::connect(shim.paths.appd.clone())
+                    .and_then(|mut appd| appd.open(uri.clone(), token));
+                match opened {
+                    Ok(uid) => {
+                        drv_os::say!("drv-dbus-shim: {uri:?} opens as uid {uid}");
+                        0
+                    }
+                    Err(err) => {
+                        drv_os::say!("drv-dbus-shim: OpenURI: {err}");
+                        2
+                    }
                 }
             };
             if let Err(err) = shim.respond(&handle, &caller, code, HashMap::new()) {

@@ -1,18 +1,24 @@
-//! The ssh agent, a supervisor service. OpenSSH's ssh-agent runs here, as this uid, with the
-//! authenticators' hidraw nodes (a udev rule makes them ours) and its socket in our private
-//! `/tmp`. This process fronts it on the public socket (`/run/drv/agent`, in every
-//! app's root) and lets through the UIDs the manifest grants `agent`, checked on each
-//! connection (SO_PEERCRED) and refused at accept otherwise. ssh-agent itself would refuse
-//! them all: it serves its own uid only, which is why the door is a separate process.
+//! The ssh agent, a supervisor service (or a `sys-vault` VM service in drv 2.0). OpenSSH's
+//! ssh-agent runs here, as this uid, with the authenticators' hidraw nodes (a udev rule makes
+//! them ours) and its socket in our private `/tmp`. This process fronts it on the public
+//! socket (`/run/drv/agent`, in every app's root) or on `AF_VSOCK` (`--vsock-listen`) /
+//! `AF_UNIX` (`--unix-listen`) in vault mode.
+//!
+//! In supervisor mode, every connection is checked on `SO_PEERCRED` against `drv-appd` /
+//! `drv-vmd`. In vault mode, Dom0 `drv-vmd` writes a newline-terminated JSON header
+//! (`{"uid":...,"app":...,"agent":...,"fido":[...]}\n`) before forwarding the SSH agent
+//! stream, and connections without `agent == true` are refused.
 //!
 //! The authenticator's PIN never passes through an app. When a granted app lists or signs
 //! while the agent holds no keys and an authenticator is plugged in, the door asks the
-//! person at the shell (fd `shell`) and loads the resident keys with `ssh-add -K` itself.
-//! ssh-agent's own prompts while signing (the PIN of a verify-required key, a touch) come
-//! the same way: we are its askpass, reaching the door over a socket in our `/tmp`.
-//! WebAuthn on the same authenticators is drv-fido's door, a process of its own.
+//! person at the shell (fd `shell` or `--shell-sock`) and loads the resident keys with
+//! `ssh-add -K` itself. ssh-agent's own prompts while signing (the PIN of a verify-required
+//! key, a touch) come the same way: we are its askpass, reaching the door over a socket in
+//! our `/tmp`. WebAuthn on the same authenticators is drv-fido's door, a process of its own.
 
+use std::fs::{self, File};
 use std::io::{self, BufRead as _, Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -49,6 +55,16 @@ enum Cmd {
         ssh_agent: PathBuf,
         #[arg(long)]
         ssh_add: PathBuf,
+        /// `sys-vault` VM mode: listen on `AF_VSOCK` (`VMADDR_CID_ANY`) on this port.
+        #[arg(long, conflicts_with = "unix_listen")]
+        vsock_listen: Option<u32>,
+        /// `sys-vault` / test mode: listen on an `AF_UNIX` `SOCK_STREAM` socket at this path.
+        #[arg(long, conflicts_with = "vsock_listen")]
+        unix_listen: Option<PathBuf>,
+        /// Connect to `drv-shell`'s ask socket at this `AF_UNIX` `SOCK_STREAM` path instead of
+        /// taking the supervisor `shell` FD.
+        #[arg(long)]
+        shell_sock: Option<PathBuf>,
     },
 }
 
@@ -75,7 +91,17 @@ fn main() {
             private,
             ssh_agent,
             ssh_add,
-        } => serve(&private, &ssh_agent, &ssh_add),
+            vsock_listen,
+            unix_listen,
+            shell_sock,
+        } => serve(
+            &private,
+            &ssh_agent,
+            &ssh_add,
+            vsock_listen,
+            unix_listen.as_deref(),
+            shell_sock.as_deref(),
+        ),
     };
     if let Err(err) = result {
         drv_os::say!("drv-agent: {err}");
@@ -83,17 +109,100 @@ fn main() {
     }
 }
 
-fn serve(private: &Path, ssh_agent: &Path, ssh_add: &Path) -> Result<(), String> {
-    let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
-    let shell = fds
-        .socket("shell", Kind::SeqPacket)
-        .map_err(|e| e.to_string())?;
-    // The door (`/run/drv/agent`, in every app's root), bound by the supervisor before the
-    // set started: an app started meanwhile waits in the backlog instead of finding no
-    // socket. The door is the uid check below, not a mode: apps of any uid may connect.
-    let listener = fds.listener("listener").map_err(|e| e.to_string())?;
-    let appd = Arc::new(Appd::open().map_err(|e| format!("drv-appd: {e}"))?);
-    let _ = std::fs::remove_file(ASKPASS);
+enum VaultListener {
+    Vsock(OwnedFd),
+    Unix(UnixListener),
+}
+
+impl VaultListener {
+    fn accept(&self) -> io::Result<OwnedFd> {
+        match self {
+            VaultListener::Vsock(fd) => drv_os::vsock::accept(fd),
+            VaultListener::Unix(l) => l.accept().map(|(s, _)| OwnedFd::from(s)),
+        }
+    }
+}
+
+fn connect_shell_sock(path: &Path) -> Result<OwnedFd, String> {
+    let mut tries = 0;
+    loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => return Ok(OwnedFd::from(stream)),
+            Err(err)
+                if tries < 60
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                tries += 1;
+                drv_os::say!(
+                    "drv-agent: shell socket {} not ready yet ({err}); retrying",
+                    path.display()
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        }
+    }
+}
+
+fn bind_unix_listener(path: &Path) -> Result<UnixListener, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(path);
+    UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn serve(
+    private: &Path,
+    ssh_agent: &Path,
+    ssh_add: &Path,
+    vsock_listen: Option<u32>,
+    unix_listen: Option<&Path>,
+    shell_sock: Option<&Path>,
+) -> Result<(), String> {
+    let vault_listener = if let Some(port) = vsock_listen {
+        Some(VaultListener::Vsock(
+            drv_os::vsock::listen(port).map_err(|e| format!("vsock port {port}: {e}"))?,
+        ))
+    } else if let Some(path) = unix_listen {
+        Some(VaultListener::Unix(bind_unix_listener(path)?))
+    } else {
+        None
+    };
+
+    let (shell_fd, supervisor_listener, appd) = if vault_listener.is_some() {
+        let shell_fd = match shell_sock {
+            Some(path) => connect_shell_sock(path)?,
+            None => {
+                let mut fds =
+                    drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
+                fds.socket("shell", Kind::Stream)
+                    .or_else(|_| fds.socket("shell", Kind::SeqPacket))
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        (shell_fd, None, None)
+    } else {
+        let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
+        let shell_fd = match shell_sock {
+            Some(path) => connect_shell_sock(path)?,
+            None => fds
+                .socket("shell", Kind::SeqPacket)
+                .or_else(|_| fds.socket("shell", Kind::Stream))
+                .map_err(|e| e.to_string())?,
+        };
+        // The door (`/run/drv/agent`, in every app's root), bound by the supervisor before the
+        // set started: an app started meanwhile waits in the backlog instead of finding no
+        // socket. The door is the uid check below, not a mode: apps of any uid may connect.
+        let listener = fds.listener("listener").map_err(|e| e.to_string())?;
+        let appd = Arc::new(Appd::open().map_err(|e| format!("drv-appd: {e}"))?);
+        (shell_fd, Some(listener), Some(appd))
+    };
+
+    let _ = fs::remove_file(ASKPASS);
     let askpass = UnixListener::bind(ASKPASS).map_err(|e| format!("{ASKPASS}: {e}"))?;
     let me = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut agent = Command::new(ssh_agent)
@@ -117,7 +226,7 @@ fn serve(private: &Path, ssh_agent: &Path, ssh_add: &Path) -> Result<(), String>
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let shell = Shell::start(shell, "drv-agent")?;
+    let shell = Shell::start(shell_fd, "drv-agent")?;
     drv_os::say!("drv-agent: serving the doors");
     let door = Arc::new(Door {
         private: private.to_owned(),
@@ -128,6 +237,23 @@ fn serve(private: &Path, ssh_agent: &Path, ssh_add: &Path) -> Result<(), String>
     });
     let asked = door.clone();
     std::thread::spawn(move || asked.serve_askpass(askpass));
+
+    if let Some(listener) = vault_listener {
+        loop {
+            let stream = match listener.accept() {
+                Ok(stream) => stream,
+                Err(err) => {
+                    drv_os::say!("drv-agent: accept: {err}");
+                    continue;
+                }
+            };
+            let door = door.clone();
+            std::thread::spawn(move || door.vault_client(stream));
+        }
+    }
+
+    let listener = supervisor_listener.expect("supervisor listener present in non-vault mode");
+    let appd = appd.expect("appd present in non-vault mode");
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -177,9 +303,31 @@ struct Door {
 }
 
 impl Door {
+    /// One `sys-vault` client: reads the Dom0 `drv-vmd` JSON header, enforces `agent == true`,
+    /// and forwards SSH agent messages.
+    fn vault_client(&self, stream: OwnedFd) {
+        let (uid, policy) = match door::read_vault_peer(&stream) {
+            Ok(peer) => peer,
+            Err(err) => {
+                drv_os::say!("drv-agent: invalid vault peer header: {err}");
+                return;
+            }
+        };
+        if !policy.agent {
+            drv_os::say!(
+                "drv-agent: refused {} (uid {uid}): agent not granted",
+                policy.name
+            );
+            return;
+        }
+        if let Err(err) = self.client(&policy.name, uid, File::from(stream)) {
+            drv_os::say!("drv-agent: {} (uid {uid}): {err}", policy.name);
+        }
+    }
+
     /// One client: each of its messages to ssh-agent and the reply back. A list or a sign
     /// with nothing loaded loads first.
-    fn client(&self, app: &str, uid: u32, mut client: UnixStream) -> io::Result<()> {
+    fn client(&self, app: &str, uid: u32, mut client: impl io::Read + io::Write) -> io::Result<()> {
         let mut agent = UnixStream::connect(&self.private)?;
         loop {
             let Some(msg) = read_message(&mut client)? else {
@@ -350,7 +498,7 @@ impl Drop for Signing<'_> {
 
 /// An authenticator we may open: a hidraw node udev gave our group.
 fn authenticator_present() -> bool {
-    let Ok(dev) = std::fs::read_dir("/dev") else {
+    let Ok(dev) = fs::read_dir("/dev") else {
         return false;
     };
     dev.flatten().any(|e| {
@@ -383,7 +531,7 @@ fn askpass(sock: &Path, kind: &str, prompt: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_message(from: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
+fn read_message(from: &mut impl io::Read) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match from.read_exact(&mut len) {
         Ok(()) => {}
@@ -399,7 +547,135 @@ fn read_message(from: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-fn write_message(to: &mut UnixStream, body: &[u8]) -> io::Result<()> {
+fn write_message(to: &mut impl io::Write, body: &[u8]) -> io::Result<()> {
     to.write_all(&(body.len() as u32).to_be_bytes())?;
     to.write_all(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drv_policy::seq;
+    use drv_shell::ask;
+
+    #[test]
+    fn cli_parses_vault_flags_and_rejects_conflict() {
+        let parsed = Args::try_parse_from([
+            "drv-agent",
+            "serve",
+            "--ssh-agent",
+            "/bin/ssh-agent",
+            "--ssh-add",
+            "/bin/ssh-add",
+            "--vsock-listen",
+            "6001",
+            "--shell-sock",
+            "/run/drv/agent-ask.sock",
+        ])
+        .unwrap();
+        match parsed.command {
+            Cmd::Serve {
+                vsock_listen,
+                unix_listen,
+                shell_sock,
+                ..
+            } => {
+                assert_eq!(vsock_listen, Some(6001));
+                assert_eq!(unix_listen, None);
+                assert_eq!(shell_sock, Some(PathBuf::from("/run/drv/agent-ask.sock")));
+            }
+        }
+
+        assert!(Args::try_parse_from([
+            "drv-agent",
+            "serve",
+            "--ssh-agent",
+            "/bin/ssh-agent",
+            "--ssh-add",
+            "/bin/ssh-add",
+            "--vsock-listen",
+            "6001",
+            "--unix-listen",
+            "/tmp/agent.sock",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn vault_client_enforces_agent_grant_and_forwards_messages() {
+        let dir = std::env::temp_dir().join(format!("drv-agent-vault-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let private_sock = dir.join("ssh-agent.sock");
+        let _ = fs::remove_file(&private_sock);
+        let mock_agent = UnixListener::bind(&private_sock).unwrap();
+
+        // Mock ssh-agent: handles 2 concurrent connections (client's persistent connection
+        // plus count_keys()'s probe connection).
+        let agent_thread = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = mock_agent.accept().unwrap();
+                handlers.push(std::thread::spawn(move || {
+                    while let Some(req) = read_message(&mut s).unwrap() {
+                        assert_eq!(req, vec![SSH_AGENTC_REQUEST_IDENTITIES]);
+                        // Reply with 1 key so load_if_empty doesn't touch /dev or shell.
+                        let reply = [SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 1];
+                        write_message(&mut s, &reply).unwrap();
+                    }
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+        });
+
+        let (shell_client_fd, shell_server_fd) = seq::stream_pair().unwrap();
+        let shell_server = std::thread::spawn(move || {
+            let (hello, _) = seq::recv::<ask::Request>(&shell_server_fd).unwrap();
+            assert!(matches!(hello, ask::Request::Hello { .. }));
+            seq::send(
+                &shell_server_fd,
+                &ask::Response::Hello {
+                    version: ask::VERSION,
+                },
+                &[],
+            )
+            .unwrap();
+            shell_server_fd
+        });
+        let shell = Shell::start(shell_client_fd, "drv-agent-test").unwrap();
+        std::mem::forget(shell_server.join().unwrap());
+
+        let door = Arc::new(Door {
+            private: private_sock.clone(),
+            ssh_add: PathBuf::from("/bin/false"),
+            shell,
+            loading: Mutex::new(()),
+            signing: Mutex::new(Vec::new()),
+        });
+
+        // 1) Refused when agent == false.
+        let (mut c_denied, s_denied) = UnixStream::pair().unwrap();
+        c_denied
+            .write_all(b"{\"uid\":100105,\"app\":\"browser\",\"agent\":false,\"fido\":[]}\n")
+            .unwrap();
+        door.vault_client(OwnedFd::from(s_denied));
+        assert!(read_message(&mut c_denied).unwrap().is_none());
+
+        // 2) Allowed when agent == true; trailing SSH agent frame is preserved and forwarded.
+        let (mut c_ok, s_ok) = UnixStream::pair().unwrap();
+        c_ok.write_all(b"{\"uid\":100103,\"app\":\"terminal\",\"agent\":true,\"fido\":[]}\n")
+            .unwrap();
+        write_message(&mut c_ok, &[SSH_AGENTC_REQUEST_IDENTITIES]).unwrap();
+        c_ok.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let d2 = door.clone();
+        let worker = std::thread::spawn(move || d2.vault_client(OwnedFd::from(s_ok)));
+        let resp = read_message(&mut c_ok).unwrap().unwrap();
+        assert_eq!(resp, vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 1]);
+        worker.join().unwrap();
+        agent_thread.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

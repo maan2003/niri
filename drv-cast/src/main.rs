@@ -648,8 +648,8 @@ fn run() -> Result<(), String> {
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
     let compositor = fds.socket("compositor", Kind::SeqPacket).map_err(|e| e.to_string())?;
     let shell = fds.socket("shell", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let listener = fds.listener_of("listener", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let door = Arc::new(Door::open().map_err(|e| format!("drv-appd: {e}"))?);
+    let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
+    let door = Arc::new(Door::open().map_err(|e| format!("door: {e}"))?);
     let (tx, rx) = mpsc::channel::<Event>();
     let pw = Pw::start(tx.clone()).map_err(|e| format!("{e:#}"))?;
 
