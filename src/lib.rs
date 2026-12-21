@@ -9,6 +9,7 @@ pub mod cli;
 pub mod cursor;
 #[cfg(feature = "dbus")]
 pub mod dbus;
+pub mod drv2;
 pub mod frame_clock;
 pub mod gpu;
 pub mod handlers;

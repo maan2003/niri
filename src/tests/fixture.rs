@@ -52,6 +52,14 @@ impl Fixture {
     }
 
     pub fn with_policy(config: Config, policy: PolicyClient) -> Self {
+        Self::with_optional_policy(config, Some(policy))
+    }
+
+    pub fn without_policy(config: Config) -> Self {
+        Self::with_optional_policy(config, None)
+    }
+
+    fn with_optional_policy(config: Config, policy: Option<PolicyClient>) -> Self {
         let event_loop = EventLoop::try_new().unwrap();
         let handle = event_loop.handle();
 
@@ -126,7 +134,11 @@ impl Fixture {
             identity: None,
         });
 
-        let client = Client::new(sock2);
+        self.attach_client_stream(sock2)
+    }
+
+    pub fn attach_client_stream(&mut self, sock: UnixStream) -> ClientId {
+        let client = Client::new(sock);
         let id = client.id;
 
         let fd = client.event_loop.as_fd().try_clone_to_owned().unwrap();

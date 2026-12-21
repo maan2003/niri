@@ -26,6 +26,12 @@ pub struct Cli {
     /// on a TTY as your non-main compositor instance, to avoid messing up the global environment.
     #[arg(long)]
     pub session: bool,
+    /// Path for the drv 2.0 admin Unix socket (accepts register_vm/unregister_vm with SCM_RIGHTS).
+    ///
+    /// This can also be set with the `DRV2_NIRI_ADMIN_SOCK` environment variable. If both are set,
+    /// the command line argument takes precedence.
+    #[arg(long)]
+    pub drv2_admin_sock: Option<PathBuf>,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
     pub command: Vec<OsString>,

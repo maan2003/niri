@@ -216,7 +216,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spawn_sh_at_startup = mem::take(&mut config.spawn_sh_at_startup);
     *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
 
-    let policy = connect_policy();
+    let drv2_admin_sock = niri::drv2::admin_sock_path(cli.drv2_admin_sock);
+    let policy = if drv2_admin_sock.is_some() {
+        try_connect_policy_once()
+    } else {
+        Some(connect_policy())
+    };
     if !niri::wire::init() {
         error!("no fds from the supervisor (LISTEN_FDS): the compositor runs under drv-supervisor");
         std::process::exit(1);
@@ -247,6 +252,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.session,
     )
     .unwrap();
+
+    if let Some(path) = drv2_admin_sock {
+        state.niri.start_drv2_admin(path)?;
+    }
 
     // Set WAYLAND_DISPLAY for children.
     let socket_name = state.niri.socket_name.as_deref().unwrap();
@@ -417,6 +426,28 @@ fn config_path(cli_path: Option<PathBuf>) -> ConfigPath {
     } else {
         // Couldn't find the home directory, or whatever.
         ConfigPath::Explicit(system_path)
+    }
+}
+
+/// In `drv 2.0` mode (`--drv2-admin-sock` / `DRV2_NIRI_ADMIN_SOCK`), `drv-appd` is optional:
+/// VM clients carry unforgeable identity from their per-VM listener FD, while any non-VM client
+/// fails closed to `AppPolicy::unknown()` if `drv-appd` is absent.
+fn try_connect_policy_once() -> Option<PolicyClient> {
+    let path = env::var_os(drv_policy::env::APPD_SOCKET)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/drv/appd.sock"));
+    match PolicyClient::connect(path.clone()) {
+        Ok(policy) => {
+            info!("connected to drv-appd at {}", path.display());
+            Some(policy)
+        }
+        Err(err) => {
+            info!(
+                "drv2 mode: drv-appd not available at {} ({err}); non-VM clients fail closed",
+                path.display()
+            );
+            None
+        }
     }
 }
 

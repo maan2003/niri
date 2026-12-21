@@ -1,0 +1,678 @@
+//! `drv 2.0` per-VM Wayland listener registration and `drv-vmd` integration.
+//!
+//! Instead of accepting all apps on a shared `/run/drv/wayland` socket and asking `drv-appd`
+//! about `SO_PEERCRED` UIDs, `drv-vmd` creates one listening `AF_UNIX` socket per VM and passes
+//! the listening FD to `niri` over the admin socket (`DRV2_NIRI_ADMIN_SOCK` / `--drv2-admin-sock`)
+//! via `SCM_RIGHTS`. Every Wayland client accepted on that listener is immediately tagged with the
+//! unforgeable VM identity (`vm_id`, `app`, `globals`, `disposable`).
+//!
+//! When `DRV2_VMD_SOCK` is set, `spawn "<app>"` keybinds send `{"op":"spawn","app":"<app>"}\n`
+//! over `AF_UNIX` to `drv-vmd` instead of calling `drv-appd`.
+
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, fs};
+
+use calloop::generic::Generic;
+use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use drv_policy::{AppPolicy, Global as PolicyGlobal};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, SocketType,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::niri::State;
+
+/// Environment variable naming `niri`'s `drv 2.0` admin Unix socket path.
+pub const ENV_ADMIN_SOCK: &str = "DRV2_NIRI_ADMIN_SOCK";
+
+/// Environment variable naming `drv-vmd`'s Unix socket path for `spawn "<app>"` requests.
+pub const ENV_VMD_SOCK: &str = "DRV2_VMD_SOCK";
+
+/// Maximum length of a single newline-terminated admin request line.
+const MAX_ADMIN_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum number of `SCM_RIGHTS` FDs read in a single `recvmsg` call on the admin socket.
+const MAX_ADMIN_FDS: usize = 8;
+
+/// Resolve the `drv 2.0` admin socket path from CLI flag (takes precedence) or
+/// `DRV2_NIRI_ADMIN_SOCK`.
+pub fn admin_sock_path(cli_path: Option<PathBuf>) -> Option<PathBuf> {
+    cli_path.or_else(|| {
+        env::var_os(ENV_ADMIN_SOCK)
+            .filter(|x| !x.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// Resolve `drv-vmd`'s socket path from `DRV2_VMD_SOCK`.
+pub fn vmd_sock_path() -> Option<PathBuf> {
+    env::var_os(ENV_VMD_SOCK)
+        .filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Unforgeable VM identity attached to every Wayland client accepted from a VM's listener FD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmIdentity {
+    pub vm_id: String,
+    pub app: String,
+    pub globals: Vec<String>,
+    pub disposable: bool,
+}
+
+impl VmIdentity {
+    /// Convert the VM's declared global allowlist into an [`AppPolicy`] enforced by niri's
+    /// Wayland global filters and window rules.
+    ///
+    /// Unknown or non-optional global names fail closed (grant no additional optional globals).
+    pub fn to_app_policy(&self) -> AppPolicy {
+        let mut parsed = Vec::new();
+        for name in &self.globals {
+            match parse_policy_global(name) {
+                Some(global) => {
+                    if !parsed.contains(&global) {
+                        parsed.push(global);
+                    }
+                }
+                None => {
+                    debug!(
+                        "drv2 vm_id={:?}: ignoring unknown or baseline global {:?}",
+                        self.vm_id, name
+                    );
+                }
+            }
+        }
+        let gpu = parsed.contains(&PolicyGlobal::Dmabuf);
+        AppPolicy {
+            name: self.app.clone(),
+            gpu,
+            globals: parsed,
+            grants: Vec::new(),
+            icon: None,
+            agent: false,
+            fido: Vec::new(),
+        }
+    }
+}
+
+/// Map a `drv 2.0` global name (either `drv-policy` kebab-case/snake_case or Wayland protocol
+/// interface name) to its [`PolicyGlobal`].
+pub fn parse_policy_global(name: &str) -> Option<PolicyGlobal> {
+    match name {
+        "dmabuf" | "zwp_linux_dmabuf_v1" => Some(PolicyGlobal::Dmabuf),
+        "layer-shell" | "layer_shell" | "zwlr_layer_shell_v1" => Some(PolicyGlobal::LayerShell),
+        "session-lock" | "session_lock" | "ext_session_lock_manager_v1" => {
+            Some(PolicyGlobal::SessionLock)
+        }
+        "data-control"
+        | "data_control"
+        | "zwlr_data_control_manager_v1"
+        | "ext_data_control_manager_v1" => Some(PolicyGlobal::DataControl),
+        "foreign-toplevel" | "foreign_toplevel" | "ext_foreign_toplevel_list_v1" => {
+            Some(PolicyGlobal::ForeignToplevel)
+        }
+        "workspaces" | "ext_workspace_manager_v1" => Some(PolicyGlobal::Workspaces),
+        "output-management"
+        | "output_management"
+        | "zwlr_output_manager_v1"
+        | "zwlr_output_power_manager_v1" => Some(PolicyGlobal::OutputManagement),
+        "gamma-control" | "gamma_control" | "zwlr_gamma_control_manager_v1" => {
+            Some(PolicyGlobal::GammaControl)
+        }
+        "screencopy" | "zwlr_screencopy_manager_v1" => Some(PolicyGlobal::Screencopy),
+        "image-copy-capture"
+        | "image_copy_capture"
+        | "ext_image_copy_capture_manager_v1"
+        | "ext_output_image_capture_source_manager_v1" => Some(PolicyGlobal::ImageCopyCapture),
+        "virtual-keyboard" | "virtual_keyboard" | "zwp_virtual_keyboard_manager_v1" => {
+            Some(PolicyGlobal::VirtualKeyboard)
+        }
+        "virtual-pointer" | "virtual_pointer" | "zwlr_virtual_pointer_manager_v1" => {
+            Some(PolicyGlobal::VirtualPointer)
+        }
+        "input-method" | "input_method" | "zwp_input_method_manager_v2" => {
+            Some(PolicyGlobal::InputMethod)
+        }
+        "security-context" | "security_context" | "wp_security_context_manager_v1" => {
+            Some(PolicyGlobal::SecurityContext)
+        }
+        _ => None,
+    }
+}
+
+/// Requests accepted on `niri`'s `drv 2.0` admin socket (newline-terminated JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AdminRequest {
+    RegisterVm {
+        vm_id: String,
+        app: String,
+        #[serde(default)]
+        globals: Vec<String>,
+        #[serde(default)]
+        disposable: bool,
+    },
+    UnregisterVm {
+        vm_id: String,
+    },
+}
+
+/// Reply sent for each admin request (newline-terminated JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl AdminResponse {
+    pub fn ok() -> Self {
+        Self {
+            ok: true,
+            error: None,
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(msg.into()),
+        }
+    }
+}
+
+/// Request sent by `niri` to `drv-vmd` over `DRV2_VMD_SOCK`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VmdRequest {
+    Spawn { app: String },
+}
+
+/// Unlinks the admin socket path when dropped.
+pub struct AdminSocketGuard {
+    path: PathBuf,
+}
+
+impl AdminSocketGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AdminSocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Bind `niri`'s `drv 2.0` admin `AF_UNIX` `SOCK_STREAM` socket (unlinking any stale socket,
+/// setting mode `0600` and non-blocking).
+pub fn bind_admin_socket(path: &Path) -> io::Result<(UnixListener, AdminSocketGuard)> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+
+    Ok((
+        listener,
+        AdminSocketGuard {
+            path: path.to_path_buf(),
+        },
+    ))
+}
+
+/// Register the `drv 2.0` admin socket listener on `niri`'s Calloop event loop.
+pub fn serve_admin_listener(
+    event_loop: &LoopHandle<'static, State>,
+    listener: UnixListener,
+) -> anyhow::Result<RegistrationToken> {
+    listener.set_nonblocking(true)?;
+    let source = Generic::new(listener, Interest::READ, Mode::Level);
+    let token = event_loop.insert_source(source, |_, listener, state| {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(err) = attach_admin_client(&state.niri.event_loop, stream) {
+                        warn!("drv2 admin: failed to attach client connection: {err}");
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    warn!("drv2 admin: accept error: {err}");
+                    break;
+                }
+            }
+        }
+        Ok(PostAction::Continue)
+    })?;
+    Ok(token)
+}
+
+fn attach_admin_client(
+    event_loop: &LoopHandle<'static, State>,
+    stream: UnixStream,
+) -> anyhow::Result<()> {
+    stream.set_nonblocking(true)?;
+    let source = Generic::new(stream, Interest::READ, Mode::Level);
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut fds: VecDeque<OwnedFd> = VecDeque::new();
+
+    event_loop.insert_source(source, move |_, stream, state| {
+        let mut tmp = [0u8; 4096];
+        loop {
+            let mut cmsg_space =
+                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_ADMIN_FDS))];
+            let mut control = RecvAncillaryBuffer::new(&mut cmsg_space);
+
+            match rustix::net::recvmsg(
+                &**stream,
+                &mut [IoSliceMut::new(&mut tmp)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            ) {
+                Ok(msg) => {
+                    for cmsg in control.drain() {
+                        if let RecvAncillaryMessage::ScmRights(received) = cmsg {
+                            fds.extend(received);
+                        }
+                    }
+
+                    if msg.bytes == 0 {
+                        if !buf.is_empty() {
+                            debug!("drv2 admin: peer closed with trailing unterminated data");
+                        }
+                        return Ok(PostAction::Remove);
+                    }
+
+                    buf.extend_from_slice(&tmp[..msg.bytes]);
+
+                    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                        let mut line: Vec<u8> = buf.drain(..=nl).collect();
+                        while matches!(line.last(), Some(b'\n' | b'\r')) {
+                            line.pop();
+                        }
+
+                        let response = handle_admin_line(&line, &mut fds, state);
+                        if let Err(err) = write_admin_response(&**stream, &response) {
+                            warn!("drv2 admin: failed to write response: {err}");
+                            return Ok(PostAction::Remove);
+                        }
+                    }
+
+                    if buf.len() > MAX_ADMIN_LINE_BYTES {
+                        let _ = write_admin_response(
+                            &**stream,
+                            &AdminResponse::err("request line exceeds maximum length"),
+                        );
+                        return Ok(PostAction::Remove);
+                    }
+                }
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => {
+                    warn!("drv2 admin: recvmsg error: {err}");
+                    return Ok(PostAction::Remove);
+                }
+            }
+        }
+        Ok(PostAction::Continue)
+    })?;
+
+    Ok(())
+}
+
+fn handle_admin_line(line: &[u8], fds: &mut VecDeque<OwnedFd>, state: &mut State) -> AdminResponse {
+    let req: AdminRequest = match serde_json::from_slice(line) {
+        Ok(req) => req,
+        Err(err) => {
+            fds.clear();
+            return AdminResponse::err(format!("invalid request: {err}"));
+        }
+    };
+
+    match req {
+        AdminRequest::RegisterVm {
+            vm_id,
+            app,
+            globals,
+            disposable,
+        } => {
+            if vm_id.is_empty() {
+                fds.clear();
+                return AdminResponse::err("vm_id must not be empty");
+            }
+            if app.is_empty() {
+                fds.clear();
+                return AdminResponse::err("app must not be empty");
+            }
+            if fds.len() != 1 {
+                let got = fds.len();
+                fds.clear();
+                return AdminResponse::err(format!(
+                    "register_vm requires exactly 1 SCM_RIGHTS fd, got {got}"
+                ));
+            }
+            let fd = fds.pop_front().unwrap();
+            let listener = match validate_listener_fd(fd) {
+                Ok(listener) => listener,
+                Err(err) => return AdminResponse::err(err),
+            };
+
+            let identity = VmIdentity {
+                vm_id,
+                app,
+                globals,
+                disposable,
+            };
+            match state.niri.register_vm(identity, listener) {
+                Ok(()) => AdminResponse::ok(),
+                Err(err) => AdminResponse::err(err),
+            }
+        }
+        AdminRequest::UnregisterVm { vm_id } => {
+            if !fds.is_empty() {
+                let got = fds.len();
+                fds.clear();
+                return AdminResponse::err(format!("unregister_vm expects 0 fds, got {got}"));
+            }
+            if vm_id.is_empty() {
+                return AdminResponse::err("vm_id must not be empty");
+            }
+            state.niri.unregister_vm(&vm_id);
+            AdminResponse::ok()
+        }
+    }
+}
+
+fn validate_listener_fd(fd: OwnedFd) -> Result<UnixListener, String> {
+    let sock_type = rustix::net::sockopt::socket_type(&fd)
+        .map_err(|err| format!("received fd is not a socket: {err}"))?;
+    if sock_type != SocketType::STREAM {
+        return Err(format!(
+            "received fd must be SOCK_STREAM, got {sock_type:?}"
+        ));
+    }
+    let listening = rustix::net::sockopt::socket_acceptconn(&fd)
+        .map_err(|err| format!("failed to query SO_ACCEPTCONN on received fd: {err}"))?;
+    if !listening {
+        return Err("received fd is not a listening socket".to_owned());
+    }
+    let listener = UnixListener::from(fd);
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("failed to set listener nonblocking: {err}"))?;
+    Ok(listener)
+}
+
+fn write_admin_response(mut stream: &UnixStream, response: &AdminResponse) -> io::Result<()> {
+    let mut bytes =
+        serde_json::to_vec(response).map_err(|err| io::Error::other(err.to_string()))?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)
+}
+
+/// Send one newline-terminated JSON admin request (with optional `SCM_RIGHTS` FD) and read one
+/// newline-terminated JSON [`AdminResponse`] back.
+pub fn send_admin_request(
+    stream: &UnixStream,
+    req: &AdminRequest,
+    fd: Option<BorrowedFd<'_>>,
+) -> io::Result<AdminResponse> {
+    let mut payload = serde_json::to_vec(req).map_err(|err| io::Error::other(err.to_string()))?;
+    payload.push(b'\n');
+
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    let fds_slice = fd.as_slice();
+    if !fds_slice.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds_slice)) {
+        return Err(io::Error::other(
+            "failed to encode SCM_RIGHTS control message",
+        ));
+    }
+
+    let sent = rustix::net::sendmsg(
+        stream.as_fd(),
+        &[IoSlice::new(&payload)],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )?;
+    if sent != payload.len() {
+        return Err(io::Error::other(format!(
+            "short sendmsg on drv2 admin socket: sent {sent} of {} bytes",
+            payload.len()
+        )));
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut reply_line = String::new();
+    let n = reader.read_line(&mut reply_line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "drv2 admin socket closed before reply",
+        ));
+    }
+    serde_json::from_str(&reply_line)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+}
+
+/// Synchronously send `{"op":"spawn","app":"<app>"}\n` over `AF_UNIX` to `DRV2_VMD_SOCK`.
+pub fn send_spawn_request(sock_path: &Path, app: &str) -> io::Result<()> {
+    let mut stream = UnixStream::connect(sock_path)?;
+    let timeout = Some(Duration::from_secs(5));
+    let _ = stream.set_write_timeout(timeout);
+    let _ = stream.set_read_timeout(timeout);
+
+    let req = VmdRequest::Spawn {
+        app: app.to_owned(),
+    };
+    let mut payload = serde_json::to_vec(&req).map_err(|err| io::Error::other(err.to_string()))?;
+    payload.push(b'\n');
+    stream.write_all(&payload)?;
+    stream.flush()?;
+
+    // Read optional reply line from drv-vmd so errors are surfaced cleanly in logs.
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    match reader.read_line(&mut reply) {
+        Ok(0) => Ok(()),
+        Ok(_) => {
+            if let Ok(resp) = serde_json::from_str::<AdminResponse>(&reply) {
+                if !resp.ok {
+                    return Err(io::Error::other(
+                        resp.error
+                            .unwrap_or_else(|| "drv-vmd spawn failed".to_owned()),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Dispatch `spawn "<app>"` to `drv-vmd` on a background thread so a slow VM launch never stalls
+/// the compositor event loop.
+pub fn spawn_app(sock_path: PathBuf, app: String) {
+    let builder = std::thread::Builder::new().name("drv2-vmd-spawn".to_owned());
+    let spawn_res = builder.spawn(move || match send_spawn_request(&sock_path, &app) {
+        Ok(()) => info!(
+            "drv2: requested spawn of {app:?} via {}",
+            sock_path.display()
+        ),
+        Err(err) => warn!(
+            "drv2: error spawning {app:?} via {}: {err}",
+            sock_path.display()
+        ),
+    });
+    if let Err(err) = spawn_res {
+        warn!("drv2: failed to spawn worker thread for drv-vmd spawn request: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kebab_snake_and_wayland_global_names() {
+        assert_eq!(parse_policy_global("dmabuf"), Some(PolicyGlobal::Dmabuf));
+        assert_eq!(
+            parse_policy_global("zwp_linux_dmabuf_v1"),
+            Some(PolicyGlobal::Dmabuf)
+        );
+        assert_eq!(
+            parse_policy_global("layer-shell"),
+            Some(PolicyGlobal::LayerShell)
+        );
+        assert_eq!(
+            parse_policy_global("layer_shell"),
+            Some(PolicyGlobal::LayerShell)
+        );
+        assert_eq!(
+            parse_policy_global("zwlr_layer_shell_v1"),
+            Some(PolicyGlobal::LayerShell)
+        );
+        assert_eq!(
+            parse_policy_global("zwlr_screencopy_manager_v1"),
+            Some(PolicyGlobal::Screencopy)
+        );
+        assert_eq!(
+            parse_policy_global("ext_data_control_manager_v1"),
+            Some(PolicyGlobal::DataControl)
+        );
+        assert_eq!(parse_policy_global("wl_compositor"), None);
+        assert_eq!(parse_policy_global("nonexistent_global"), None);
+    }
+
+    #[test]
+    fn vm_identity_to_app_policy_fails_closed_for_unknown_globals() {
+        let vm = VmIdentity {
+            vm_id: "browser-1".to_owned(),
+            app: "browser".to_owned(),
+            globals: vec![
+                "zwp_linux_dmabuf_v1".to_owned(),
+                "dmabuf".to_owned(),
+                "wl_compositor".to_owned(),
+                "totally_unknown".to_owned(),
+            ],
+            disposable: false,
+        };
+        let policy = vm.to_app_policy();
+        assert_eq!(policy.name, "browser");
+        assert!(policy.gpu);
+        assert!(policy.allows(PolicyGlobal::Dmabuf));
+        assert!(!policy.allows(PolicyGlobal::LayerShell));
+        assert!(!policy.allows(PolicyGlobal::Screencopy));
+        assert!(!policy.allows(PolicyGlobal::DataControl));
+        assert_eq!(policy.globals, vec![PolicyGlobal::Dmabuf]);
+    }
+
+    #[test]
+    fn admin_request_wire_format_roundtrip() {
+        let raw = r#"{"op":"register_vm","vm_id":"browser","app":"browser","globals":["dmabuf"],"disposable":false}"#;
+        let parsed: AdminRequest = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed,
+            AdminRequest::RegisterVm {
+                vm_id: "browser".to_owned(),
+                app: "browser".to_owned(),
+                globals: vec!["dmabuf".to_owned()],
+                disposable: false,
+            }
+        );
+
+        let raw_unreg = r#"{"op":"unregister_vm","vm_id":"browser"}"#;
+        let parsed_unreg: AdminRequest = serde_json::from_str(raw_unreg).unwrap();
+        assert_eq!(
+            parsed_unreg,
+            AdminRequest::UnregisterVm {
+                vm_id: "browser".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            serde_json::to_string(&AdminResponse::ok()).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AdminResponse::err("boom")).unwrap(),
+            r#"{"ok":false,"error":"boom"}"#
+        );
+    }
+
+    #[test]
+    fn send_spawn_request_sends_exact_vmd_wire_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "niri-drv2-vmd-test-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("vmd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream.write_all(b"{\"ok\":true}\n").unwrap();
+            line
+        });
+
+        send_spawn_request(&sock_path, "browser").unwrap();
+        let received = server.join().unwrap();
+        assert_eq!(received, "{\"op\":\"spawn\",\"app\":\"browser\"}\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_spawn_request_propagates_vmd_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "niri-drv2-vmd-err-test-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("vmd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream
+                .write_all(b"{\"ok\":false,\"error\":\"unknown app\"}\n")
+                .unwrap();
+        });
+
+        let err = send_spawn_request(&sock_path, "nope").unwrap_err();
+        assert!(err.to_string().contains("unknown app"));
+        server.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

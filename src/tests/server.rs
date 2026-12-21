@@ -13,7 +13,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn with_policy(config: Config, policy: PolicyClient) -> Self {
+    pub fn with_policy(config: Config, policy: Option<PolicyClient>) -> Self {
         let event_loop = EventLoop::try_new().unwrap();
         let handle = event_loop.handle();
         let display = Display::new().unwrap();

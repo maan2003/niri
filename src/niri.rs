@@ -246,10 +246,19 @@ pub struct SavedKeyboardState {
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
     /// Connection to the policy daemon; asked once per new connection, cached per UID.
-    pub policy: PolicyClient,
+    /// `None` in pure `drv 2.0` mode when `drv-appd` is not running (non-VM clients fail closed).
+    pub policy: Option<PolicyClient>,
     /// Our launch channel to drv-appd, from the supervisor's wire (`Attach::Appd`). The public
     /// socket launches nothing; without this, spawn binds do nothing.
     pub launcher: Option<PolicyClient>,
+    /// `drv 2.0` admin socket guard (unlinks socket on drop).
+    pub drv2_admin_socket: Option<crate::drv2::AdminSocketGuard>,
+    /// Calloop token for the `drv 2.0` admin listener.
+    pub drv2_admin_token: Option<RegistrationToken>,
+    /// Active `drv 2.0` per-VM Wayland listeners keyed by `vm_id`.
+    pub drv2_vm_listeners: HashMap<String, RegistrationToken>,
+    /// Path to `drv-vmd`'s socket (`DRV2_VMD_SOCK`) for `spawn "<app>"` requests.
+    pub drv2_vmd_sock: Option<PathBuf>,
     /// The poke line to drv-shell, from the supervisor: `show-launcher` writes a byte to it.
     pub menu: Option<std::os::unix::net::UnixStream>,
     /// The key line to drv-keys, from the supervisor: the volume and brightness binds write
@@ -840,7 +849,7 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Config,
-        policy: PolicyClient,
+        policy: Option<PolicyClient>,
         event_loop: LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
@@ -2707,7 +2716,7 @@ impl Niri {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Rc<RefCell<Config>>,
-        policy: PolicyClient,
+        policy: Option<PolicyClient>,
         event_loop: LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
@@ -3238,6 +3247,10 @@ impl Niri {
 
             policy,
             launcher: None,
+            drv2_admin_socket: None,
+            drv2_admin_token: None,
+            drv2_vm_listeners: HashMap::new(),
+            drv2_vmd_sock: crate::drv2::vmd_sock_path(),
             menu: None,
             keys: None,
             portal: None,
@@ -3251,15 +3264,19 @@ impl Niri {
         niri
     }
 
-    /// Asks drv-appd, over our launch channel, to start the named app as its own UID. Only a
-    /// name: arguments and environment come from the app's manifest, so a key binding is just
-    /// a launcher.
+    /// Asks `drv-vmd` (when `DRV2_VMD_SOCK` is set) or `drv-appd` (over our launch channel) to
+    /// start the named app. Only a name: arguments and environment come from the app's manifest,
+    /// so a key binding is just a launcher.
     pub fn launch(&mut self, command: Vec<String>) {
         let [app] = command.as_slice() else {
             warn!("spawn takes exactly one app name, got {command:?}");
             return;
         };
         let app = app.clone();
+        if let Some(vmd_sock) = self.drv2_vmd_sock.clone() {
+            crate::drv2::spawn_app(vmd_sock, app);
+            return;
+        }
         let Some(launcher) = self.launcher.as_mut() else {
             warn!("cannot launch {app:?}: no launch channel from the supervisor (yet)");
             return;
@@ -3270,6 +3287,122 @@ impl Niri {
         match launcher.launch(app.clone(), Some(token)) {
             Ok(uid) => info!("launched {app:?} as uid {uid}"),
             Err(err) => warn!("error launching {app:?}: {err}"),
+        }
+    }
+
+    /// Bind and register the `drv 2.0` admin Unix socket on the compositor's Calloop event loop.
+    pub fn start_drv2_admin(&mut self, path: PathBuf) -> anyhow::Result<()> {
+        if let Some(old_token) = self.drv2_admin_token.take() {
+            self.event_loop.remove(old_token);
+        }
+        self.drv2_admin_socket = None;
+
+        let (listener, guard) = crate::drv2::bind_admin_socket(&path)
+            .with_context(|| format!("error binding drv2 admin socket at {}", path.display()))?;
+        let token = crate::drv2::serve_admin_listener(&self.event_loop, listener)
+            .context("error registering drv2 admin socket on event loop")?;
+
+        info!("listening on drv2 admin socket: {}", path.display());
+        self.drv2_admin_socket = Some(guard);
+        self.drv2_admin_token = Some(token);
+        Ok(())
+    }
+
+    /// Register a per-VM Wayland listening socket FD received from `drv-vmd`.
+    ///
+    /// Every client accepted from `listener` is immediately tagged with `identity` without any
+    /// `SO_PEERCRED` / `drv-appd` lookup.
+    pub fn register_vm(
+        &mut self,
+        identity: crate::drv2::VmIdentity,
+        listener: UnixListener,
+    ) -> Result<(), String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("failed to set VM listener nonblocking: {err}"))?;
+
+        let vm_id = identity.vm_id.clone();
+        let policy = Arc::new(identity.to_app_policy());
+        let vm = Arc::new(identity);
+
+        if let Some(old_token) = self.drv2_vm_listeners.remove(&vm_id) {
+            info!("replacing existing drv2 VM listener for vm_id={vm_id:?}");
+            self.event_loop.remove(old_token);
+        }
+
+        let source = Generic::new(listener, Interest::READ, Mode::Level);
+        let vm_for_cb = vm.clone();
+        let policy_for_cb = policy.clone();
+        let token = self
+            .event_loop
+            .insert_source(source, move |_, listener, state| {
+                loop {
+                    match listener.accept() {
+                        Ok((client, _)) => state.niri.insert_vm_client(
+                            client,
+                            vm_for_cb.clone(),
+                            policy_for_cb.clone(),
+                        ),
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            warn!(
+                                "error accepting client on drv2 VM listener {:?}: {err}",
+                                vm_for_cb.vm_id
+                            );
+                            break;
+                        }
+                    }
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|err| format!("failed to insert VM listener into event loop: {err}"))?;
+
+        info!(
+            "registered drv2 VM listener: vm_id={:?} app={:?} disposable={} globals={:?}",
+            vm.vm_id, vm.app, vm.disposable, vm.globals
+        );
+        self.drv2_vm_listeners.insert(vm_id, token);
+        Ok(())
+    }
+
+    /// Remove the Calloop listener source for a `drv 2.0` VM cleanly.
+    pub fn unregister_vm(&mut self, vm_id: &str) -> bool {
+        if let Some(token) = self.drv2_vm_listeners.remove(vm_id) {
+            self.event_loop.remove(token);
+            info!("unregistered drv2 VM listener: vm_id={vm_id:?}");
+            true
+        } else {
+            debug!("drv2 unregister_vm: vm_id={vm_id:?} not registered");
+            false
+        }
+    }
+
+    /// Insert a Wayland client accepted from a `drv 2.0` per-VM listener FD, directly tagged
+    /// with its unforgeable VM identity and policy.
+    pub fn insert_vm_client(
+        &mut self,
+        client: UnixStream,
+        vm: Arc<crate::drv2::VmIdentity>,
+        policy: Arc<AppPolicy>,
+    ) {
+        debug!(
+            "new drv2 VM client: vm_id={:?} app={:?} disposable={} gpu={} globals={:?}",
+            vm.vm_id, vm.app, vm.disposable, policy.gpu, policy.globals
+        );
+
+        let config = self.config.borrow();
+        let data = Arc::new(ClientState {
+            compositor_state: Default::default(),
+            can_view_decoration_globals: config.prefer_no_csd,
+            primary_selection_disabled: config.clipboard.disable_primary,
+            restricted: false,
+            credentials_unknown: false,
+            policy,
+            vm: Some(vm),
+        });
+
+        if let Err(err) = self.display_handle.insert_client(client, data) {
+            warn!("error inserting drv2 VM client: {err}");
         }
     }
 
@@ -3317,12 +3450,16 @@ impl Niri {
             Some(uid) => Ok(uid),
             None => rustix::net::sockopt::socket_peercred(&client).map(|cred| cred.uid.as_raw()),
         };
-        let policy = match uid {
-            Ok(uid) => self.policy.lookup(uid).unwrap_or_else(|err| {
+        let policy = match (self.policy.as_mut(), uid) {
+            (Some(policy_client), Ok(uid)) => policy_client.lookup(uid).unwrap_or_else(|err| {
                 warn!("policy lookup for uid {uid} failed, treating as unknown: {err}");
                 Arc::new(AppPolicy::unknown())
             }),
-            Err(err) => {
+            (None, Ok(uid)) => {
+                debug!("no policy daemon connected; treating uid {uid} as unknown");
+                Arc::new(AppPolicy::unknown())
+            }
+            (_, Err(err)) => {
                 warn!("error getting client credentials, treating as unknown: {err}");
                 Arc::new(AppPolicy::unknown())
             }
@@ -3337,6 +3474,7 @@ impl Niri {
             restricted,
             credentials_unknown,
             policy,
+            vm: None,
         });
 
         if let Err(err) = self.display_handle.insert_client(client, data) {
@@ -7224,6 +7362,7 @@ impl Niri {
                 agent: false,
                 fido: Vec::new(),
             }),
+            vm: None,
         });
         match self.display_handle.insert_client(UnixStream::from(sock), data) {
             Ok(_) => info!("shell attached"),
@@ -7250,6 +7389,7 @@ impl Niri {
                 agent: false,
                 fido: Vec::new(),
             }),
+            vm: None,
         });
         match self.display_handle.insert_client(UnixStream::from(sock), data) {
             Ok(_) => info!("{name} client attached"),
@@ -7852,6 +7992,8 @@ pub struct ClientState {
     pub credentials_unknown: bool,
     /// What this client's UID may do; decides which optional globals it sees.
     pub policy: Arc<AppPolicy>,
+    /// Unforgeable VM identity when this client arrived on a `drv 2.0` per-VM listener FD.
+    pub vm: Option<Arc<crate::drv2::VmIdentity>>,
 }
 
 impl ClientData for ClientState {
