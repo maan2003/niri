@@ -152,11 +152,27 @@ impl GpuClient {
 
     /// Runs the GPU server on a thread in this process. For tests and debugging only.
     pub fn spawn_thread(mode: Mode) -> anyhow::Result<Self> {
+        Self::spawn_thread_with_render_node(mode, None)
+    }
+
+    /// Runs the GPU server on a thread in this process, optionally bound to a specific DRM render
+    /// node so DMA-buf external memory import is enabled in headless mode.
+    pub fn spawn_thread_with_render_node(
+        mode: Mode,
+        render_node_hint: Option<DevId>,
+    ) -> anyhow::Result<Self> {
         let (ours, theirs) = Channel::pair()?;
         let thread = std::thread::Builder::new()
             .name("gpu-server".into())
             .spawn(move || {
-                super::server::run(theirs.into_fd(), mode, false, Vec::new(), None, false)
+                super::server::run(
+                    theirs.into_fd(),
+                    mode,
+                    false,
+                    Vec::new(),
+                    render_node_hint,
+                    false,
+                )
             })?;
         let mut client = Self {
             chan: ours,

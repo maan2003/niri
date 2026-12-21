@@ -4,25 +4,36 @@
 //! crucial parts like dmabufs.
 
 use std::mem;
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
+use calloop::generic::Generic;
+use calloop::ping::make_ping;
+use calloop::{Interest, LoopHandle, Mode as CalloopMode, PostAction};
+use drv_policy::Global as PolicyGlobal;
 use niri_config::OutputName;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::element::RenderElementStates;
+use smithay::backend::renderer::ImportDma;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::utils::Size;
+use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::presentation::Refresh;
 
 use super::{IpcOutputMap, OutputId, RenderResult};
 use crate::gpu::client::{GpuClient, Mode as GpuMode};
+use crate::gpu::protocol::GpuEvent;
 use crate::gpu::remote::RemoteRenderer;
-use crate::niri::{Niri, RedrawState};
+use crate::niri::{client_allows, Niri, RedrawState, State};
 use crate::utils::{get_monotonic_time, logical_output};
 
 pub struct Headless {
     renderer: Option<RemoteRenderer>,
+    render_node: Option<DrmNode>,
+    dmabuf_global: Option<DmabufGlobal>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
 }
 
@@ -30,6 +41,8 @@ impl Headless {
     pub fn new() -> Self {
         Self {
             renderer: None,
+            render_node: None,
+            dmabuf_global: None,
             ipc_outputs: Default::default(),
         }
     }
@@ -46,6 +59,68 @@ impl Headless {
         let client = GpuClient::spawn_thread(GpuMode::Headless)?;
         self.renderer = Some(RemoteRenderer::new(client));
         Ok(())
+    }
+
+    /// Initialize an in-process Vulkan renderer bound to `render_node`, advertise
+    /// `zwp_linux_dmabuf_v1` (respecting per-client `PolicyGlobal::Dmabuf`), and register the
+    /// GPU event channel so async screenshots complete on the event loop.
+    pub fn add_dmabuf_renderer(
+        &mut self,
+        niri: &mut Niri,
+        render_node: DrmNode,
+    ) -> anyhow::Result<()> {
+        if self.renderer.is_some() {
+            error!("add_dmabuf_renderer: renderer must not already exist");
+            return Ok(());
+        }
+
+        let mut client =
+            GpuClient::spawn_thread_with_render_node(GpuMode::Headless, Some(render_node.dev_id()))?;
+        let poll_fd = client.as_fd().try_clone_to_owned()?;
+        let (ping, ping_source) = make_ping().context("error creating headless GPU ping")?;
+        client.set_waker(move || ping.ping());
+
+        let renderer = RemoteRenderer::new(client);
+        let formats = renderer.dmabuf_formats();
+        let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), formats)
+            .build()
+            .context("error building headless default dmabuf feedback")?;
+        let dmabuf_global = niri
+            .dmabuf_state
+            .create_global_with_filter_and_default_feedback::<State, _>(
+                &niri.display_handle,
+                &default_feedback,
+                client_allows(PolicyGlobal::Dmabuf),
+            );
+
+        register_headless_gpu_source(&niri.event_loop, poll_fd);
+        niri.event_loop
+            .insert_source(ping_source, |_, _, state| {
+                state.backend.headless().dispatch_gpu_events(&mut state.niri);
+            })
+            .map_err(|err| anyhow::anyhow!("error registering headless GPU ping: {err}"))?;
+
+        self.renderer = Some(renderer);
+        self.render_node = Some(render_node);
+        self.dmabuf_global = Some(dmabuf_global);
+        niri.update_paints();
+        Ok(())
+    }
+
+    pub fn dispatch_gpu_events(&mut self, niri: &mut Niri) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let events = renderer.client().take_events();
+        for event in events {
+            match event {
+                GpuEvent::Png { token, data } => niri.on_screenshot_encoded(token, data),
+                GpuEvent::Error { message } => {
+                    warn!("headless GPU request failed: {message}");
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn add_output(&mut self, niri: &mut Niri, n: u8, size: (u16, u16)) {
@@ -122,7 +197,7 @@ impl Headless {
     }
 
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {
-        None
+        self.render_node
     }
 
     pub fn render(&mut self, niri: &mut Niri, output: &Output) -> RenderResult {
@@ -151,13 +226,52 @@ impl Headless {
         RenderResult::Submitted
     }
 
-    pub fn import_dmabuf(&mut self, _dmabuf: &Dmabuf) -> bool {
-        unimplemented!()
+    pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return false;
+        };
+        match renderer.import_dmabuf(dmabuf, None) {
+            Ok(_texture) => {
+                if dmabuf.node().is_none() {
+                    dmabuf.set_node(self.render_node);
+                }
+                true
+            }
+            Err(err) => {
+                debug!("headless: error importing dmabuf: {err:?}");
+                false
+            }
+        }
     }
 
     pub fn ipc_outputs(&self) -> Arc<Mutex<IpcOutputMap>> {
         self.ipc_outputs.clone()
     }
+}
+
+fn register_headless_gpu_source(event_loop: &LoopHandle<'static, State>, poll_fd: OwnedFd) {
+    event_loop
+        .insert_source(
+            Generic::new(poll_fd, Interest::READ, CalloopMode::Level),
+            |_, _, state| {
+                let headless = state.backend.headless();
+                let Some(renderer) = headless.renderer.as_mut() else {
+                    return Ok(PostAction::Remove);
+                };
+                if !renderer.client().is_readable() {
+                    headless.dispatch_gpu_events(&mut state.niri);
+                    return Ok(PostAction::Continue);
+                }
+                if let Err(err) = renderer.client().recv_event() {
+                    error!("headless: lost GPU thread: {err:#}");
+                    state.niri.stop_signal.stop();
+                    return Ok(PostAction::Remove);
+                }
+                headless.dispatch_gpu_events(&mut state.niri);
+                Ok(PostAction::Continue)
+            },
+        )
+        .unwrap();
 }
 
 impl Default for Headless {

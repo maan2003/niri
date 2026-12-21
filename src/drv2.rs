@@ -163,6 +163,21 @@ pub enum AdminRequest {
     UnregisterVm {
         vm_id: String,
     },
+    /// List mapped windows together with their unforgeable `VmIdentity` (admin/verification).
+    ListWindows,
+    /// Render the active output to a PNG at `path` (admin/headless verification).
+    Screenshot {
+        path: String,
+    },
+}
+
+/// Window summary returned by `AdminRequest::ListWindows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminWindowInfo {
+    pub app: Option<String>,
+    pub vm_id: Option<String>,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
 }
 
 /// Reply sent for each admin request (newline-terminated JSON).
@@ -171,6 +186,8 @@ pub struct AdminResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<AdminWindowInfo>>,
 }
 
 impl AdminResponse {
@@ -178,6 +195,15 @@ impl AdminResponse {
         Self {
             ok: true,
             error: None,
+            windows: None,
+        }
+    }
+
+    pub fn ok_windows(windows: Vec<AdminWindowInfo>) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            windows: Some(windows),
         }
     }
 
@@ -185,6 +211,7 @@ impl AdminResponse {
         Self {
             ok: false,
             error: Some(msg.into()),
+            windows: None,
         }
     }
 }
@@ -394,6 +421,69 @@ fn handle_admin_line(line: &[u8], fds: &mut VecDeque<OwnedFd>, state: &mut State
             }
             state.niri.unregister_vm(&vm_id);
             AdminResponse::ok()
+        }
+        AdminRequest::ListWindows => {
+            use smithay::reexports::wayland_server::Resource as _;
+            use smithay::wayland::compositor::with_states;
+            use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+
+            fds.clear();
+            let mut windows = Vec::new();
+            for (_monitor, mapped) in state.niri.layout.windows() {
+                let Some(toplevel) = mapped.window.toplevel() else {
+                    continue;
+                };
+                let surface = toplevel.wl_surface();
+                let (app, vm_id) = surface
+                    .client()
+                    .and_then(|c| {
+                        c.get_data::<crate::niri::ClientState>().map(|d| {
+                            (
+                                Some(d.policy.name.clone()),
+                                d.vm.as_ref().map(|v| v.vm_id.clone()),
+                            )
+                        })
+                    })
+                    .unwrap_or((None, None));
+                let (app_id, title) = with_states(surface, |states| {
+                    let role = states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .map(|d| d.lock().unwrap());
+                    match role {
+                        Some(r) => (r.app_id.clone(), r.title.clone()),
+                        None => (None, None),
+                    }
+                });
+                windows.push(AdminWindowInfo {
+                    app,
+                    vm_id,
+                    app_id,
+                    title,
+                });
+            }
+            AdminResponse::ok_windows(windows)
+        }
+        AdminRequest::Screenshot { path } => {
+            fds.clear();
+            if path.is_empty() {
+                return AdminResponse::err("screenshot path must not be empty");
+            }
+            let Some(output) = state.niri.layout.active_output().cloned() else {
+                return AdminResponse::err("no active output");
+            };
+            let res = state
+                .backend
+                .with_primary_renderer(|renderer| {
+                    state
+                        .niri
+                        .screenshot(renderer, &output, true, false, Some(path))
+                });
+            match res {
+                Some(Ok(())) => AdminResponse::ok(),
+                Some(Err(err)) => AdminResponse::err(format!("screenshot failed: {err:#}")),
+                None => AdminResponse::err("no primary renderer available"),
+            }
         }
     }
 }

@@ -247,17 +247,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Increase the buffer size so that it's harder to crash a frozen client with a 1000 Hz mouse.
     set_default_max_buffer_size(&display, 1024 * 1024);
 
+    let headless = cli.headless
+        || env::var_os("NIRI_HEADLESS")
+            .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
+
     let mut state = State::new(
         config,
         policy,
         event_loop.handle(),
         event_loop.get_signal(),
         display,
-        false,
+        headless,
         true,
         cli.session,
     )
     .unwrap();
+
+    if headless {
+        let render_node_path =
+            env::var("NIRI_HEADLESS_RENDER_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let headless_backend = state.backend.headless();
+        let renderer_res = smithay::backend::drm::DrmNode::from_path(&render_node_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|node| headless_backend.add_dmabuf_renderer(&mut state.niri, node));
+        if let Err(err) = renderer_res {
+            warn!(
+                "headless: could not initialize DMA-buf renderer on {render_node_path} ({err:#}); \
+                 falling back to generic headless Vulkan renderer"
+            );
+            if let Err(err2) = headless_backend.add_renderer() {
+                warn!("headless: could not initialize generic Vulkan renderer: {err2:#}");
+            }
+        }
+        headless_backend.add_output(&mut state.niri, 1, (1024, 640));
+        // Headless test mode has no drv-authd peer to unlock the session lease.
+        state.niri.lease_until = Some(std::time::Duration::MAX);
+    }
 
     if let Some(path) = drv2_admin_sock {
         state.niri.start_drv2_admin(path)?;

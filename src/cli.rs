@@ -32,6 +32,10 @@ pub struct Cli {
     /// the command line argument takes precedence.
     #[arg(long)]
     pub drv2_admin_sock: Option<PathBuf>,
+    /// Run with the headless Vulkan backend (no TTY/DRM master required; optional DMA-buf render
+    /// node). Can also be enabled via `NIRI_HEADLESS=1`.
+    #[arg(long)]
+    pub headless: bool,
     /// Command to run upon compositor startup.
     #[arg(last = true)]
     pub command: Vec<OsString>,

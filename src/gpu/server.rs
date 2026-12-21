@@ -69,7 +69,18 @@ pub fn run(
         EventLoop::try_new().context("error creating event loop")?;
 
     let renderer = match mode {
-        Mode::Headless => Some(new_headless_renderer()?),
+        Mode::Headless => {
+            if let Some(hint) = render_node_hint {
+                let node = smithay::backend::drm::DrmNode::from_dev_id(hint)
+                    .context("resolving headless render node")?;
+                Some(
+                    VelloRenderer::new_for_node(node)
+                        .context("creating Vello Vulkan renderer for render node")?,
+                )
+            } else {
+                Some(new_headless_renderer()?)
+            }
+        }
         Mode::Drm => None,
     };
     let exec = Executor::new(renderer);
