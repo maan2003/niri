@@ -59,9 +59,6 @@
             fileset = lib.fileset.unions [
               ./niri-config
               ./drv-supervisor
-              ./drv-appd
-              ./drv-forker
-              ./drv-init
               ./drv-os
               ./niri-ipc
               ./drv-policy
@@ -104,19 +101,12 @@
 
           strictDeps = true;
 
-          # The supervisor, drv-appd, drv-forker, the drv CLI, the bridge (with its chooser
-          # probe) and the set's windows ship with the compositor.
+          # The supervisor, the D-Bus shim, and the set's services ship with the compositor.
           cargoBuildFlags = [
             "-p"
             "niri"
             "-p"
             "drv-supervisor"
-            "-p"
-            "drv-appd"
-            "-p"
-            "drv-forker"
-            "-p"
-            "drv-init"
             "-p"
             "drv-seat"
             "-p"

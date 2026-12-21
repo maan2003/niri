@@ -13,12 +13,11 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use drv_fido::wire::{Reply, Request};
-use drv_policy::door::{self, Door as Appd};
+use drv_policy::door;
 use drv_policy::{AppPolicy, seq};
 use drv_shell::ask::Client as Shell;
 use libwebauthn::UvUpdate;
@@ -36,26 +35,6 @@ use libwebauthn::webauthn::WebAuthn as _;
 use libwebauthn::webauthn::error::{PlatformError, WebAuthnError};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tokio::sync::{Notify, broadcast};
-
-/// Accepts forever on the door. Each connection is one request, answered when its ceremony
-/// ends; ceremonies queue on `one`.
-pub fn serve(
-    listener: UnixListener,
-    appd: Arc<Appd>,
-    shell: Arc<Shell>,
-    psl: Option<Arc<dyn PublicSuffixList>>,
-) -> std::io::Result<()> {
-    let runtime = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(2)
-            .build()?,
-    );
-    let one = Arc::new(Mutex::new(()));
-    appd.serve(listener, "drv-fido", move |sock, uid, policy| {
-        handle_connection(sock, uid, &policy, &one, &runtime, &shell, psl.as_deref());
-    })
-}
 
 /// Accepts forever in `sys-vault` VM mode (`AF_VSOCK` or `AF_UNIX` `SOCK_STREAM`). Each
 /// connection starts with a newline-terminated JSON [`drv_policy::door::VaultPeer`] header
@@ -571,13 +550,13 @@ async fn prompt(
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     use drv_policy::AppPolicy;
 
     use super::{
-        Mutex, OwnedFd, Reply, Request, Shell, UnixListener, allowed, handle_vault_connection,
-        hung_up, relying_party, seq,
+        Mutex, OwnedFd, Reply, Request, Shell, allowed, handle_vault_connection, hung_up,
+        relying_party, seq,
     };
 
     #[test]

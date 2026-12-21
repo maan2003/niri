@@ -33,22 +33,20 @@ pub struct Service {
     /// `(path, mode)`: directories it owns (tmpfiles rules), checked before each start and in its
     /// root.
     pub dirs: Vec<(PathBuf, u32)>,
-    /// Directories of another member's it sees in its root, unchecked here (the forker: the
-    /// person's files, drv-files', so it can idmap an app's `folders` from there).
+    /// Directories of another member's it sees in its root, unchecked here (`drv-vmd`:
+    /// the person's files tree so `virtiofsd` can expose `<files>/.docs/<app>` reflink grants).
     pub binds: Vec<PathBuf>,
     /// Capabilities a non-root service keeps (ambient, so they survive the exec): its whole
     /// bounding set, so nothing it runs can have more.
     pub caps: CapabilitySet,
     /// Entries under `/run` it sees; everything else under `/run` is gone.
     pub expose: Vec<PathBuf>,
-    /// Keeps the host's network namespace (the forker: apps with `network` get it from there).
+    /// Keeps the host's network namespace (`drv-vmd`, `drv-net-broker`).
     pub network: bool,
-    /// Sees the cgroup tree writable (the forker: one cgroup per app under its subtree).
+    /// Sees the cgroup tree writable (`drv-vmd`: one cgroup per VM under its subtree).
     pub cgroups: bool,
     /// Sees `/sys` writable (the media keys: the backlight), as far as its groups allow.
     pub writable_sys: bool,
-    /// Sees the nix daemon's socket directory (the forker: apps with `nix` get it from there).
-    pub nix_daemon: bool,
 }
 
 /// A member's root, built in the child: what every member gets, plus its `expose` entries
@@ -93,13 +91,6 @@ fn build_root(service: &Service) -> Result<(), String> {
             "/sys/fs/cgroup".into(),
             clone(Path::new("/sys/fs/cgroup"), rw_noexec)?,
         ));
-    }
-    if service.nix_daemon {
-        let socket = Path::new("/nix/var/nix/daemon-socket");
-        // A host without a daemon has no such directory: then no app gets nix.
-        if let Ok(fd) = clone(socket, ro_noexec) {
-            mounts.push((socket.into(), fd));
-        }
     }
     let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
     for path in &service.expose {
@@ -157,11 +148,11 @@ pub fn capability(name: &str) -> Result<CapabilitySet, String> {
     })
 }
 
-/// Our two cgroups under the subtree systemd delegated to us, made once. `apps`: drv-forker
-/// owns the directory (it makes `app-<uid>` cgroups in it) and its process files; our own
+/// Our two cgroups under the subtree delegated to us, made once. `apps`: `drv-vmd` owns
+/// the directory (it makes per-VM cgroups in it) and its process files; our own
 /// `cgroup.procs` is group-writable for it (the common ancestor of any move). The one chown
 /// of our life. `set`: ours, where every member puts itself before it switches user. Both
-/// `cgroup.kill` files stay ours: one write to each ends every app, then every member, with
+/// `cgroup.kill` files stay ours: one write to each ends every VM, then every member, with
 /// no CAP_KILL.
 pub struct Cgroups {
     apps_kill: PathBuf,
@@ -171,7 +162,7 @@ pub struct Cgroups {
 }
 
 impl Cgroups {
-    pub fn create(forker_uid: u32, forker_gid: u32) -> Result<Self, String> {
+    pub fn create(vmd_uid: u32, vmd_gid: u32) -> Result<Self, String> {
         let ours = drv_os::own_cgroup()?;
         let mkdir = |dir: &Path| match std::fs::create_dir(dir) {
             Ok(()) | Err(_) if dir.is_dir() => Ok(()),
@@ -181,8 +172,8 @@ impl Cgroups {
         let apps = ours.join("apps");
         mkdir(&apps)?;
         let owner = (
-            Some(rustix::process::Uid::from_raw(forker_uid)),
-            Some(rustix::process::Gid::from_raw(forker_gid)),
+            Some(rustix::process::Uid::from_raw(vmd_uid)),
+            Some(rustix::process::Gid::from_raw(vmd_gid)),
         );
         for path in [
             apps.clone(),
@@ -194,8 +185,8 @@ impl Cgroups {
                 .map_err(|e| format!("chown {}: {e}", path.display()))?;
         }
         // Moving a process needs write access to the common ancestor's cgroup.procs: ours,
-        // for the forker (set -> apps/app-<uid>) and for us (root -> set) alike. Ours by
-        // owner, the forker's by group.
+        // for drv-vmd (set -> apps/<vm>) and for us (root -> set) alike. Ours by owner,
+        // drv-vmd's by group.
         let procs = ours.join("cgroup.procs");
         rustix::fs::chown(&procs, None, owner.1)
             .map_err(|e| format!("chgrp {}: {e}", procs.display()))?;

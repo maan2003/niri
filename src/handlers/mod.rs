@@ -497,7 +497,7 @@ impl SecurityContextHandler for State {
                 state.niri.insert_client(NewClient {
                     client,
                     restricted: true,
-                    identity: None,
+                    policy: None,
                 });
             })
             .unwrap();

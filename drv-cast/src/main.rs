@@ -1,5 +1,5 @@
 //! Screen sharing, cameras and microphones, a supervisor service. Apps connect to fd
-//! `listener` (`drv_cast::wire`), each keyed on its uid and drv-appd's word for it. The
+//! `listener` (`drv_cast::wire`), each keyed on its uid and `drv-vmd`'s word for it. The
 //! person is asked at the shell (fd `shell`, `drv_shell::ask`): which screen, whether the
 //! camera or the microphone. A consented cast is started at the compositor (fd
 //! `compositor`, `drv_cast::compositor`), which names the PipeWire node; the app gets a

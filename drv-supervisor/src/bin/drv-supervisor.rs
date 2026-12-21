@@ -1,21 +1,19 @@
-//! The supervisor: forks the trusted set, each as its own user with its peers already in
-//! hand, and restarts the whole set when any of it dies (see the crate docs). Every
-//! connection between two members is a socketpair made here, before either exists.
+//! The supervisor: forks the trusted drv 2.0 Dom0 set, each as its own user with its peers
+//! already in hand, and restarts the whole set when any of it dies (see the crate docs).
+//! Every connection between two Dom0 members is a socketpair made here, before either exists.
 //!
-//! Supports both drv 1.0 (default: `drv-appd`, `drv-forker`, FUSE docs, Dom0 `drv-agent` +
-//! `drv-fido`) and pure drv 2.0 (`--drv2`: `drv-vmd`, `drv-net-broker`, reflink docs,
-//! `SOCK_STREAM` doors, `agent-ask` / `fido-ask` listeners for `sys-vault`). Completely
-//! systemd-independent in both modes.
+//! Pure drv 2.0: supervises `drv-seatd`, `drv-authd`, `compositor-gpu`, `compositor`,
+//! `drv-files` (reflink grants), `drv-shell` (`agent-ask`/`fido-ask` stream listeners for
+//! `sys-vault`), `drv-cast`, `drv-keys`, `pipewire`, `wireplumber`, optional `drv-net-broker`,
+//! and `drv-vmd`. Completely systemd-independent.
 
-use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode};
 use std::time::{Duration, Instant};
-use std::{fs, io, thread};
+use std::{fs, thread};
 
 use clap::Parser;
 use drv_os::fds::{seqpacket_pair, stream_pair};
@@ -24,83 +22,8 @@ use drv_supervisor::{capability, start_service, Cgroups, Service};
 use rustix::thread::CapabilitySet;
 
 #[derive(Parser)]
-#[command(name = "drv-supervisor", about = "Start and wire the trusted set")]
+#[command(name = "drv-supervisor", about = "Start and wire the trusted drv 2.0 set")]
 struct Args {
-    /// Pure drv 2.0 mode: replaces `drv-appd`, `drv-forker`, FUSE docs, and Dom0
-    /// `drv-agent`/`drv-fido` with `drv-vmd`, `drv-net-broker`, reflink grants, and
-    /// `SOCK_STREAM` doors + `agent-ask`/`fido-ask` listeners for `sys-vault`.
-    #[arg(long)]
-    drv2: bool,
-
-    // ------------------------------------------------------------ drv 1.0 only
-    /// drv-appd's public socket, world-connectable: lookups only, gated inside (drv 1.0).
-    #[arg(long, default_value = "/run/drv/appd.sock")]
-    socket: PathBuf,
-    /// System user drv-appd runs as (drv 1.0).
-    #[arg(long, default_value = "drv-appd")]
-    appd_user: String,
-    /// drv-appd's command line, whitespace-separated (required in drv 1.0).
-    #[arg(long)]
-    appd_exec: Option<String>,
-    /// An entry under `/run` drv-appd sees (its `/run` holds nothing else). Repeatable.
-    #[arg(long = "appd-expose")]
-    appd_expose: Vec<PathBuf>,
-    /// System user drv-forker runs as (required in drv 1.0).
-    #[arg(long)]
-    forker_user: Option<String>,
-    /// drv-forker's command line, whitespace-separated (required in drv 1.0).
-    #[arg(long)]
-    forker_exec: Option<String>,
-    /// An entry under `/run` drv-forker sees (its `/run` holds nothing else). Repeatable.
-    #[arg(long = "forker-expose")]
-    forker_expose: Vec<PathBuf>,
-    /// A capability drv-forker keeps, by name (`setuid`, `setgid`, `setpcap`, `sys_admin`,
-    /// `chown` for the UID switch, the sandbox and the apps' directories). Repeatable.
-    #[arg(long = "forker-cap")]
-    forker_caps: Vec<String>,
-    /// `PATH:MODE` (octal): a directory drv-forker owns (the apps' runtime and home parents),
-    /// created before it starts.
-    #[arg(long = "forker-dir")]
-    forker_dirs: Vec<String>,
-    /// System user the ssh agent runs as (required in drv 1.0; lives in `sys-vault` in drv 2.0).
-    #[arg(long)]
-    agent_user: Option<String>,
-    /// The agent's command line, whitespace-separated (`drv-agent serve ...`, required in drv 1.0).
-    #[arg(long)]
-    agent_exec: Option<String>,
-    /// The agent's door, world-connectable (drv 1.0).
-    #[arg(long, default_value = "/run/drv/agent")]
-    agent_socket: PathBuf,
-    /// An entry under `/run` the agent sees (udev's database, for the authenticators). Repeatable.
-    #[arg(long = "agent-expose")]
-    agent_expose: Vec<PathBuf>,
-    /// `NAME=VALUE` in the agent's environment. Repeatable; it gets nothing else.
-    #[arg(long = "agent-env")]
-    agent_env: Vec<String>,
-    /// System user the FIDO door runs as (required in drv 1.0; lives in `sys-vault` in drv 2.0).
-    #[arg(long)]
-    fido_user: Option<String>,
-    /// The FIDO door's command line, whitespace-separated (`drv-fido`, required in drv 1.0).
-    #[arg(long)]
-    fido_exec: Option<String>,
-    /// The FIDO door (`SOCK_SEQPACKET`), world-connectable (drv 1.0).
-    #[arg(long, default_value = "/run/drv/fido")]
-    fido_socket: PathBuf,
-    /// An entry under `/run` the FIDO door sees (udev's database, for the authenticators).
-    /// Repeatable.
-    #[arg(long = "fido-expose")]
-    fido_expose: Vec<PathBuf>,
-    /// `NAME=VALUE` in the FIDO door's environment. Repeatable; it gets nothing else.
-    #[arg(long = "fido-env")]
-    fido_env: Vec<String>,
-    /// Where the documents FUSE mount goes (drv 1.0 only; drv 2.0 uses reflink grants).
-    #[arg(long, default_value = "/run/drv/doc")]
-    docs: PathBuf,
-    /// The compositor's shared Wayland socket for apps (drv 1.0 only; drv 2.0 uses per-VM listeners).
-    #[arg(long, default_value = "/run/drv/wayland")]
-    apps_socket: PathBuf,
-
-    // ------------------------------------------------------------ drv 2.0 only
     /// Path for `niri`'s drv 2.0 admin socket (`--drv2-admin-sock` / `DRV2_NIRI_ADMIN_SOCK`).
     #[arg(long, default_value = "/run/drv2/niri-admin.sock")]
     niri_admin_sock: PathBuf,
@@ -113,12 +36,12 @@ struct Args {
     /// `SOCK_STREAM` listener for `sys-vault`'s `drv-fido` ask prompts (`drv-shell` fd `fido-ask`).
     #[arg(long, default_value = "/run/drv/fido-ask.sock")]
     fido_ask_socket: PathBuf,
-    /// System user `drv-vmd` runs as (required with `--drv2`).
+    /// System user `drv-vmd` runs as.
     #[arg(long)]
-    vmd_user: Option<String>,
-    /// `drv-vmd`'s command line, whitespace-separated (required with `--drv2`).
+    vmd_user: String,
+    /// `drv-vmd`'s command line, whitespace-separated.
     #[arg(long)]
-    vmd_exec: Option<String>,
+    vmd_exec: String,
     /// A capability `drv-vmd` keeps, by name. Repeatable.
     #[arg(long = "vmd-cap")]
     vmd_caps: Vec<String>,
@@ -131,10 +54,10 @@ struct Args {
     /// `NAME=VALUE` in `drv-vmd`'s environment. Repeatable.
     #[arg(long = "vmd-env")]
     vmd_env: Vec<String>,
-    /// System user `drv-net-broker` runs as (optional with `--drv2`).
+    /// System user `drv-net-broker` runs as (optional).
     #[arg(long)]
     net_broker_user: Option<String>,
-    /// `drv-net-broker`'s command line, whitespace-separated (optional with `--drv2`).
+    /// `drv-net-broker`'s command line, whitespace-separated (optional).
     #[arg(long)]
     net_broker_exec: Option<String>,
     /// A capability `drv-net-broker` keeps, by name (e.g. `net_admin`). Repeatable.
@@ -150,7 +73,6 @@ struct Args {
     #[arg(long = "net-broker-env")]
     net_broker_env: Vec<String>,
 
-    // ------------------------------------------------------------ shared Dom0 services
     /// System user the auth daemon runs as.
     #[arg(long)]
     authd_user: String,
@@ -272,7 +194,7 @@ struct Args {
     /// devices), created before it starts.
     #[arg(long = "wireplumber-dir")]
     wireplumber_dirs: Vec<String>,
-    /// System user drv-files (file chooser and documents mount) runs as.
+    /// System user drv-files (file chooser and reflink document grants) runs as.
     #[arg(long)]
     files_user: String,
     /// drv-files' command line, whitespace-separated (`drv-files --files DIR`).
@@ -318,7 +240,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// `PATH` and backtraces: what our own children get on top of what is listed for them.
+/// `PATH` and backtraces: what `drv-vmd` and `drv-net-broker` get on top of what is listed.
 fn base_env() -> Vec<(String, String)> {
     let mut env = Vec::new();
     if let Ok(path) = std::env::var("PATH") {
@@ -326,12 +248,6 @@ fn base_env() -> Vec<(String, String)> {
     }
     env.push(("RUST_BACKTRACE".to_owned(), "1".to_owned()));
     env
-}
-
-fn require_arg<'a>(val: &'a Option<String>, flag: &str, mode: &str) -> Result<&'a str, String> {
-    val.as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("{flag} is required in {mode} mode"))
 }
 
 fn ensure_flag(argv: &mut Vec<String>, flag: &str, value: &str) {
@@ -350,26 +266,8 @@ fn ensure_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
     env.push((key.to_owned(), value.to_owned()));
 }
 
-/// The drv 1.0 set, in start order.
+/// The Dom0 trusted set, in start order.
 struct Set {
-    seatd: Service,
-    authd: Service,
-    gpu: Service,
-    compositor: Service,
-    files: Service,
-    forker: Service,
-    appd: Service,
-    shell: Service,
-    cast: Service,
-    agent: Service,
-    fido: Service,
-    keys: Service,
-    pipewire: Service,
-    wireplumber: Service,
-}
-
-/// The pure drv 2.0 set, in start order.
-struct SetDrv2 {
     seatd: Service,
     authd: Service,
     gpu: Service,
@@ -384,126 +282,7 @@ struct SetDrv2 {
     vmd: Service,
 }
 
-fn supervise(args: Args) -> Result<(), String> {
-    if args.drv2 {
-        supervise_drv2(args)
-    } else {
-        supervise_drv1(args)
-    }
-}
-
-fn build_shared_services(
-    args: &Args,
-) -> Result<
-    (
-        Service,
-        Service,
-        Service,
-        Service,
-        Service,
-        Service,
-        Service,
-        Service,
-        Service,
-        Service,
-    ),
-    String,
-> {
-    Ok((
-        service(
-            "drv-seatd",
-            &args.seatd_user,
-            &args.seatd_exec,
-            &args.seatd_env,
-            &[],
-            &args.seatd_caps,
-            &args.seatd_expose,
-        )?,
-        service(
-            "drv-authd",
-            &args.authd_user,
-            &args.authd_exec,
-            &[],
-            &args.authd_dirs,
-            &[],
-            &args.authd_expose,
-        )?,
-        service(
-            "compositor-gpu",
-            &args.gpu_user,
-            &args.gpu_exec,
-            &args.gpu_env,
-            &[],
-            &[],
-            &args.gpu_expose,
-        )?,
-        service(
-            "compositor",
-            &args.compositor_user,
-            &args.compositor_exec,
-            &args.compositor_env,
-            &args.compositor_dirs,
-            &[],
-            &args.compositor_expose,
-        )?,
-        service(
-            "drv-shell",
-            &args.shell_user,
-            &args.shell_exec,
-            &args.shell_env,
-            &[],
-            &[],
-            &args.shell_expose,
-        )?,
-        service(
-            "drv-files",
-            &args.files_user,
-            &args.files_exec,
-            &args.files_env,
-            &args.files_dirs,
-            &[],
-            &args.files_expose,
-        )?,
-        service(
-            "drv-cast",
-            &args.cast_user,
-            &args.cast_exec,
-            &args.cast_env,
-            &[],
-            &[],
-            &args.cast_expose,
-        )?,
-        service(
-            "drv-keys",
-            &args.keys_user,
-            &args.keys_exec,
-            &args.keys_env,
-            &[],
-            &[],
-            &args.keys_expose,
-        )?,
-        service(
-            "pipewire",
-            &args.pipewire_user,
-            &args.pipewire_exec,
-            &args.pipewire_env,
-            &[],
-            &args.pipewire_caps,
-            &args.pipewire_expose,
-        )?,
-        service(
-            "wireplumber",
-            &args.wireplumber_user,
-            &args.wireplumber_exec,
-            &args.wireplumber_env,
-            &args.wireplumber_dirs,
-            &[],
-            &args.wireplumber_expose,
-        )?,
-    ))
-}
-
-fn apply_drv2_wiring(
+fn apply_wiring(
     compositor: &mut Service,
     shell: &mut Service,
     files: &mut Service,
@@ -522,9 +301,7 @@ fn apply_drv2_wiring(
     ensure_flag(&mut shell.argv, "--vmd-sock", &vmd_s);
     ensure_env(&mut shell.env, "DRV2_VMD_SOCK", &vmd_s);
 
-    ensure_flag(&mut files.argv, "--mode", "reflink");
     ensure_flag(&mut files.argv, "--vmd-sock", &vmd_s);
-    ensure_env(&mut files.env, "DRV2_FILES_MODE", "reflink");
     ensure_env(&mut files.env, "DRV2_VMD_SOCK", &vmd_s);
 
     ensure_env(&mut cast.env, "DRV2_VMD_SOCK", &vmd_s);
@@ -533,113 +310,101 @@ fn apply_drv2_wiring(
     ensure_env(&mut vmd.env, "DRV2_NIRI_ADMIN_SOCK", &admin);
 }
 
-fn supervise_drv1(args: Args) -> Result<(), String> {
-    let (seatd, authd, gpu, compositor, shell, files, cast, keys, pipewire, wireplumber) =
-        build_shared_services(&args)?;
-    let appd_exec = require_arg(&args.appd_exec, "--appd-exec", "drv 1.0")?;
-    let forker_user = require_arg(&args.forker_user, "--forker-user", "drv 1.0")?;
-    let forker_exec = require_arg(&args.forker_exec, "--forker-exec", "drv 1.0")?;
-    let agent_user = require_arg(&args.agent_user, "--agent-user", "drv 1.0")?;
-    let agent_exec = require_arg(&args.agent_exec, "--agent-exec", "drv 1.0")?;
-    let fido_user = require_arg(&args.fido_user, "--fido-user", "drv 1.0")?;
-    let fido_exec = require_arg(&args.fido_exec, "--fido-exec", "drv 1.0")?;
-
-    let mut set = Set {
-        seatd,
-        authd,
-        gpu,
-        compositor,
-        shell,
-        files,
-        cast,
-        agent: service(
-            "drv-agent",
-            agent_user,
-            agent_exec,
-            &args.agent_env,
-            &[],
-            &[],
-            &args.agent_expose,
-        )?,
-        fido: service(
-            "drv-fido",
-            fido_user,
-            fido_exec,
-            &args.fido_env,
-            &[],
-            &[],
-            &args.fido_expose,
-        )?,
-        keys,
-        pipewire,
-        wireplumber,
-        forker: service(
-            "drv-forker",
-            forker_user,
-            forker_exec,
-            &[],
-            &args.forker_dirs,
-            &args.forker_caps,
-            &args.forker_expose,
-        )?,
-        appd: service(
-            "drv-appd",
-            &args.appd_user,
-            appd_exec,
-            &[],
-            &[],
-            &[],
-            &args.appd_expose,
-        )?,
-    };
-    // The apps' cgroups live under ours; the subtree is the forker's across restarts, the
-    // kill switches stay ours. That chown was the only one: CHOWN goes, for good.
-    // The forker sees the person's files (drv-files' tree): an app's `folders` are idmapped
-    // binds of subdirectories of it.
-    set.forker.binds = set.files.dirs.iter().map(|(d, _)| d.clone()).collect();
-    let cgroups = Cgroups::create(set.forker.uid, set.forker.gid)?;
-    drv_os::creds::drop_for_good(CapabilitySet::CHOWN)?;
-
-    let listener = listen(&args.socket)?;
-    // Datagrams with fds: the apps' shims speak each service's `wire`, not a stream.
-    let doors = Doors {
-        files: listen_seqpacket(&args.files_socket)?,
-        cast: listen_seqpacket(&args.cast_socket)?,
-        notify: listen_seqpacket(&args.notify_socket)?,
-        agent: listen(&args.agent_socket)?,
-        fido: listen_seqpacket(&args.fido_socket)?,
-        apps: listen(&args.apps_socket)?,
-        pipewire: args
-            .pipewire_sockets
-            .iter()
-            .map(|path| listen_locked(path))
-            .collect::<Result<_, _>>()?,
-    };
-
-    supervise_loop(&cgroups, || {
-        start_set(&set, &cgroups, &listener, &doors, &args.docs)
-    })
-}
-
-fn supervise_drv2(args: Args) -> Result<(), String> {
-    let (
-        seatd,
-        authd,
-        gpu,
-        mut compositor,
-        mut shell,
-        mut files,
-        mut cast,
-        keys,
-        pipewire,
-        wireplumber,
-    ) = build_shared_services(&args)?;
-    let vmd_user = require_arg(&args.vmd_user, "--vmd-user", "drv 2.0")?;
-    let vmd_exec = require_arg(&args.vmd_exec, "--vmd-exec", "drv 2.0")?;
+fn supervise(args: Args) -> Result<(), String> {
+    let seatd = service(
+        "drv-seatd",
+        &args.seatd_user,
+        &args.seatd_exec,
+        &args.seatd_env,
+        &[],
+        &args.seatd_caps,
+        &args.seatd_expose,
+    )?;
+    let authd = service(
+        "drv-authd",
+        &args.authd_user,
+        &args.authd_exec,
+        &[],
+        &args.authd_dirs,
+        &[],
+        &args.authd_expose,
+    )?;
+    let gpu = service(
+        "compositor-gpu",
+        &args.gpu_user,
+        &args.gpu_exec,
+        &args.gpu_env,
+        &[],
+        &[],
+        &args.gpu_expose,
+    )?;
+    let mut compositor = service(
+        "compositor",
+        &args.compositor_user,
+        &args.compositor_exec,
+        &args.compositor_env,
+        &args.compositor_dirs,
+        &[],
+        &args.compositor_expose,
+    )?;
+    let mut shell = service(
+        "drv-shell",
+        &args.shell_user,
+        &args.shell_exec,
+        &args.shell_env,
+        &[],
+        &[],
+        &args.shell_expose,
+    )?;
+    let mut files = service(
+        "drv-files",
+        &args.files_user,
+        &args.files_exec,
+        &args.files_env,
+        &args.files_dirs,
+        &[],
+        &args.files_expose,
+    )?;
+    let mut cast = service(
+        "drv-cast",
+        &args.cast_user,
+        &args.cast_exec,
+        &args.cast_env,
+        &[],
+        &[],
+        &args.cast_expose,
+    )?;
+    let keys = service(
+        "drv-keys",
+        &args.keys_user,
+        &args.keys_exec,
+        &args.keys_env,
+        &[],
+        &[],
+        &args.keys_expose,
+    )?;
+    let pipewire = service(
+        "pipewire",
+        &args.pipewire_user,
+        &args.pipewire_exec,
+        &args.pipewire_env,
+        &[],
+        &args.pipewire_caps,
+        &args.pipewire_expose,
+    )?;
+    let wireplumber = service(
+        "wireplumber",
+        &args.wireplumber_user,
+        &args.wireplumber_exec,
+        &args.wireplumber_env,
+        &args.wireplumber_dirs,
+        &[],
+        &args.wireplumber_expose,
+    )?;
     let mut vmd = service(
         "drv-vmd",
-        vmd_user,
-        vmd_exec,
+        &args.vmd_user,
+        &args.vmd_exec,
         &args.vmd_env,
         &args.vmd_dirs,
         &args.vmd_caps,
@@ -663,7 +428,7 @@ fn supervise_drv2(args: Args) -> Result<(), String> {
         }
     };
 
-    apply_drv2_wiring(
+    apply_wiring(
         &mut compositor,
         &mut shell,
         &mut files,
@@ -676,7 +441,7 @@ fn supervise_drv2(args: Args) -> Result<(), String> {
     // reflink grants to each VM.
     vmd.binds = files.dirs.iter().map(|(d, _)| d.clone()).collect();
 
-    let set = SetDrv2 {
+    let set = Set {
         seatd,
         authd,
         gpu,
@@ -694,9 +459,9 @@ fn supervise_drv2(args: Args) -> Result<(), String> {
     let cgroups = Cgroups::create(set.vmd.uid, set.vmd.gid)?;
     drv_os::creds::drop_for_good(CapabilitySet::CHOWN)?;
 
-    // All drv 2.0 doors and `sys-vault` ask endpoints are `SOCK_STREAM` listeners so they
-    // bridge natively over Cloud Hypervisor `vsock` without any proxy translation.
-    let doors = DoorsDrv2 {
+    // All doors and `sys-vault` ask endpoints are `SOCK_STREAM` listeners so they bridge
+    // natively over Cloud Hypervisor `vsock` without any proxy translation.
+    let doors = Doors {
         files: listen(&args.files_socket)?,
         cast: listen(&args.cast_socket)?,
         notify: listen(&args.notify_socket)?,
@@ -709,7 +474,7 @@ fn supervise_drv2(args: Args) -> Result<(), String> {
             .collect::<Result<_, _>>()?,
     };
 
-    supervise_loop(&cgroups, || start_set_drv2(&set, &cgroups, &doors))
+    supervise_loop(&cgroups, || start_set(&set, &cgroups, &doors))
 }
 
 fn supervise_loop(
@@ -756,21 +521,8 @@ fn listen(path: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// The app-facing sockets of the services in drv 1.0, bound here so an app started early
-/// waits in a backlog instead of finding no socket.
+/// The `SOCK_STREAM` sockets bound by the supervisor.
 struct Doors {
-    files: UnixListener,
-    cast: UnixListener,
-    notify: UnixListener,
-    agent: UnixListener,
-    fido: UnixListener,
-    apps: UnixListener,
-    /// PipeWire's sockets, named by their file names.
-    pipewire: Vec<(String, UnixListener)>,
-}
-
-/// The `SOCK_STREAM` sockets bound by the supervisor in pure drv 2.0 mode.
-struct DoorsDrv2 {
     files: UnixListener,
     cast: UnixListener,
     notify: UnixListener,
@@ -803,133 +555,21 @@ fn listen_locked(path: &Path) -> Result<(String, UnixListener), String> {
     Ok((name, listener))
 }
 
-/// Like `listen`, a `SOCK_SEQPACKET` listener.
-fn listen_seqpacket(path: &Path) -> Result<UnixListener, String> {
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let _ = fs::remove_file(path);
-    let sock = rustix::net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(|e| format!("socket: {e}"))?;
-    let addr = SocketAddrUnix::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    rustix::net::bind(&sock, &addr).map_err(|e| format!("bind {}: {e}", path.display()))?;
-    rustix::net::listen(&sock, 64).map_err(|e| format!("listen on {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o666))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    Ok(UnixListener::from(sock))
-}
-
-/// The documents mount, fresh for this set: a FUSE connection whose serving end goes to
-/// drv-files as fd `fuse` (drv 1.0 only).
-fn mount_docs(at: &Path, uid: u32, gid: u32) -> Result<OwnedFd, String> {
-    let target = CString::new(at.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: a NUL-terminated path; a stale mount from the last set is the expected case.
-    unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
-    fs::create_dir_all(at).map_err(|e| format!("mkdir {}: {e}", at.display()))?;
-    let fuse = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fuse")
-        .map_err(|e| format!("open /dev/fuse: {e}"))?;
-    let data = CString::new(format!(
-        "fd={},rootmode=40000,user_id={uid},group_id={gid},allow_other,default_permissions",
-        fuse.as_raw_fd()
-    ))
-    .map_err(|e| e.to_string())?;
-    // SAFETY: NUL-terminated strings, flags and data as mount(2) wants them.
-    let rc = unsafe {
-        libc::mount(
-            c"drv-doc".as_ptr(),
-            target.as_ptr(),
-            c"fuse".as_ptr(),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            data.as_ptr().cast(),
-        )
-    };
-    if rc != 0 {
-        return Err(format!(
-            "mount fuse on {}: {}",
-            at.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    Ok(OwnedFd::from(fuse))
-}
-
-/// Every link is a socketpair made here; each member gets its ends by name (drv 1.0).
+/// Dom0 internal socketpairs made here; each member gets its ends by name.
 struct Links {
     compositor_seat: (OwnedFd, OwnedFd),
     compositor_auth: (OwnedFd, OwnedFd),
     compositor_gpu: (OwnedFd, OwnedFd),
-    compositor_appd: (OwnedFd, OwnedFd),
-    /// The compositor's poke line to the shell: a byte per `show-launcher`.
     compositor_menu: (OwnedFd, OwnedFd),
-    /// The compositor's key line to drv-keys: a line per media key.
     compositor_keys: (OwnedFd, OwnedFd),
-    /// The cast line: drv-cast starts and stops what the person consented to.
     compositor_cast: (OwnedFd, OwnedFd),
-    /// The shell's Wayland connection: session-lock and layer-shell.
     shell_client: (OwnedFd, OwnedFd),
-    /// The shell's launch channel: the menu starts apps.
-    shell_appd: (OwnedFd, OwnedFd),
-    /// The shell's line to drv-authd: the lock screen's PIN goes there.
     shell_auth: (OwnedFd, OwnedFd),
-    /// drv-cast asks the person at the shell: screen picks, device consent.
     cast_shell: (OwnedFd, OwnedFd),
-    /// The ssh agent asks the person at the shell: the authenticator's PIN and touch.
-    agent_shell: (OwnedFd, OwnedFd),
-    /// The FIDO door asks the same way.
-    fido_shell: (OwnedFd, OwnedFd),
-    /// drv-files' Wayland connection: layer-shell for the chooser.
     files_client: (OwnedFd, OwnedFd),
-    appd_forker: (OwnedFd, OwnedFd),
 }
 
 impl Links {
-    fn make() -> Result<Self, String> {
-        let seq = || seqpacket_pair().map_err(|e| format!("socketpair: {e}"));
-        let stream = || stream_pair().map_err(|e| format!("socketpair: {e}"));
-        Ok(Self {
-            compositor_seat: seq()?,
-            compositor_auth: seq()?,
-            compositor_gpu: stream()?,
-            compositor_appd: stream()?,
-            compositor_menu: stream()?,
-            compositor_keys: stream()?,
-            compositor_cast: seq()?,
-            shell_client: stream()?,
-            shell_appd: stream()?,
-            shell_auth: seq()?,
-            cast_shell: seq()?,
-            agent_shell: seq()?,
-            fido_shell: seq()?,
-            files_client: stream()?,
-            appd_forker: seq()?,
-        })
-    }
-}
-
-/// Dom0 internal socketpairs for pure drv 2.0 mode (no `appd`, `forker`, `agent`, or `fido` pairs).
-struct LinksDrv2 {
-    compositor_seat: (OwnedFd, OwnedFd),
-    compositor_auth: (OwnedFd, OwnedFd),
-    compositor_gpu: (OwnedFd, OwnedFd),
-    compositor_menu: (OwnedFd, OwnedFd),
-    compositor_keys: (OwnedFd, OwnedFd),
-    compositor_cast: (OwnedFd, OwnedFd),
-    shell_client: (OwnedFd, OwnedFd),
-    shell_auth: (OwnedFd, OwnedFd),
-    cast_shell: (OwnedFd, OwnedFd),
-    files_client: (OwnedFd, OwnedFd),
-}
-
-impl LinksDrv2 {
     fn make() -> Result<Self, String> {
         let seq = || seqpacket_pair().map_err(|e| format!("socketpair: {e}"));
         let stream = || stream_pair().map_err(|e| format!("socketpair: {e}"));
@@ -974,148 +614,9 @@ fn spawn_members<'a>(
     Ok(children)
 }
 
-/// Starts the drv 1.0 set in order; a member that fails to start takes the ones already up down.
-fn start_set(
-    set: &Set,
-    cgroups: &Cgroups,
-    listener: &UnixListener,
-    doors: &Doors,
-    docs: &Path,
-) -> Result<Group, String> {
+/// Starts the Dom0 set in order; a member that fails to start takes the ones already up down.
+fn start_set(set: &Set, cgroups: &Cgroups, doors: &Doors) -> Result<Group, String> {
     let l = Links::make()?;
-    let fuse = mount_docs(docs, set.files.uid, set.files.gid)?;
-    let members: Vec<(&'static str, &Service, Vec<(&str, BorrowedFd<'_>)>)> = vec![
-        (
-            "drv-seatd",
-            &set.seatd,
-            vec![("compositor", l.compositor_seat.1.as_fd())],
-        ),
-        (
-            "drv-authd",
-            &set.authd,
-            vec![
-                ("compositor", l.compositor_auth.1.as_fd()),
-                ("locker", l.shell_auth.1.as_fd()),
-            ],
-        ),
-        (
-            "compositor-gpu",
-            &set.gpu,
-            vec![("compositor", l.compositor_gpu.1.as_fd())],
-        ),
-        (
-            "compositor",
-            &set.compositor,
-            vec![
-                ("seat", l.compositor_seat.0.as_fd()),
-                ("auth", l.compositor_auth.0.as_fd()),
-                ("gpu", l.compositor_gpu.0.as_fd()),
-                ("appd", l.compositor_appd.0.as_fd()),
-                ("menu", l.compositor_menu.0.as_fd()),
-                ("keys", l.compositor_keys.0.as_fd()),
-                ("shell-client", l.shell_client.0.as_fd()),
-                ("files-client", l.files_client.0.as_fd()),
-                ("cast", l.compositor_cast.0.as_fd()),
-                ("apps", doors.apps.as_fd()),
-            ],
-        ),
-        // drv-files serves the documents mount: anything that touches it (the forker,
-        // cloning the doors for an app's root) blocks until it answers, so it comes first.
-        (
-            "drv-files",
-            &set.files,
-            vec![
-                ("wayland", l.files_client.1.as_fd()),
-                ("fuse", fuse.as_fd()),
-                ("listener", doors.files.as_fd()),
-            ],
-        ),
-        // The forker and drv-appd before the services that ask drv-appd who their callers
-        // are.
-        (
-            "drv-forker",
-            &set.forker,
-            vec![("channel", l.appd_forker.1.as_fd())],
-        ),
-        (
-            "drv-appd",
-            &set.appd,
-            vec![
-                ("listener", listener.as_fd()),
-                ("channel", l.appd_forker.0.as_fd()),
-                ("compositor", l.compositor_appd.1.as_fd()),
-                ("shell", l.shell_appd.1.as_fd()),
-            ],
-        ),
-        (
-            "drv-shell",
-            &set.shell,
-            vec![
-                ("wayland", l.shell_client.1.as_fd()),
-                ("auth", l.shell_auth.0.as_fd()),
-                ("appd", l.shell_appd.0.as_fd()),
-                ("poke", l.compositor_menu.1.as_fd()),
-                ("cast", l.cast_shell.1.as_fd()),
-                ("agent", l.agent_shell.1.as_fd()),
-                ("fido", l.fido_shell.1.as_fd()),
-                ("listener", doors.notify.as_fd()),
-            ],
-        ),
-        (
-            "drv-cast",
-            &set.cast,
-            vec![
-                ("compositor", l.compositor_cast.1.as_fd()),
-                ("shell", l.cast_shell.0.as_fd()),
-                ("listener", doors.cast.as_fd()),
-            ],
-        ),
-        // Their doors' uid checks are their own; the wires are for the person's PIN and
-        // touch, asked at the shell.
-        (
-            "drv-agent",
-            &set.agent,
-            vec![
-                ("shell", l.agent_shell.0.as_fd()),
-                ("listener", doors.agent.as_fd()),
-            ],
-        ),
-        (
-            "drv-fido",
-            &set.fido,
-            vec![
-                ("shell", l.fido_shell.0.as_fd()),
-                ("listener", doors.fido.as_fd()),
-            ],
-        ),
-        (
-            "drv-keys",
-            &set.keys,
-            vec![("compositor", l.compositor_keys.1.as_fd())],
-        ),
-        // Last: everything that talks to PipeWire waits in its sockets' backlogs until then.
-        (
-            "pipewire",
-            &set.pipewire,
-            doors
-                .pipewire
-                .iter()
-                .map(|(name, l)| (name.as_str(), l.as_fd()))
-                .collect(),
-        ),
-        ("wireplumber", &set.wireplumber, vec![]),
-    ];
-    spawn_members(cgroups, members)
-}
-
-/// Starts the pure drv 2.0 set in order (no `drv-appd`, `drv-forker`, FUSE, or Dom0
-/// `drv-agent`/`drv-fido`).
-fn start_set_drv2(
-    set: &SetDrv2,
-    cgroups: &Cgroups,
-    doors: &DoorsDrv2,
-) -> Result<Group, String> {
-    let l = LinksDrv2::make()?;
     let mut members: Vec<(&'static str, &Service, Vec<(&str, BorrowedFd<'_>)>)> = vec![
         (
             "drv-seatd",
@@ -1202,7 +703,7 @@ fn start_set_drv2(
     spawn_members(cgroups, members)
 }
 
-/// The apps first (one cgroup write), then every member of the set (one more), then the
+/// The VMs first (one cgroup write), then every member of the set (one more), then the
 /// reaping.
 fn stop_set(cgroups: &Cgroups, children: Group) {
     if let Err(err) = cgroups.kill_apps() {
@@ -1291,7 +792,7 @@ fn service(
                 .ok_or_else(|| format!("{name}: env {kv:?} is not NAME=VALUE"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if matches!(name, "drv-appd" | "drv-forker" | "drv-vmd" | "drv-net-broker") {
+    if matches!(name, "drv-vmd" | "drv-net-broker") {
         for (k, v) in base_env() {
             ensure_env(&mut env, &k, &v);
         }
@@ -1322,13 +823,12 @@ fn service(
         binds: Vec::new(),
         caps: capset,
         expose: expose.to_vec(),
-        // Only the forker (drv 1.0), drv-vmd and drv-net-broker (drv 2.0) keep the host's
-        // network namespace. Nobody else in the set talks to anything but its fds and sockets.
-        network: matches!(name, "drv-forker" | "drv-vmd" | "drv-net-broker"),
-        cgroups: matches!(name, "drv-forker" | "drv-vmd"),
+        // Only drv-vmd and drv-net-broker keep the host's network namespace.
+        // Nobody else in the set talks to anything but its fds and sockets.
+        network: matches!(name, "drv-vmd" | "drv-net-broker"),
+        cgroups: name == "drv-vmd",
         // The media keys write the backlight; nobody else touches sysfs.
         writable_sys: name == "drv-keys",
-        nix_daemon: name == "drv-forker",
     })
 }
 
@@ -1337,10 +837,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drv2_cli_does_not_require_drv1_services() {
+    fn cli_parses_pure_drv2_flags_and_rejects_removed_drv1_flags() {
         let args = Args::try_parse_from([
             "drv-supervisor",
-            "--drv2",
             "--seatd-user",
             "drv-seatd",
             "--seatd-exec",
@@ -1407,19 +906,25 @@ mod tests {
             "/run/drv/fido-ask.sock",
         ])
         .unwrap();
-        assert!(args.drv2);
-        assert!(args.appd_exec.is_none());
-        assert!(args.forker_user.is_none());
-        assert!(args.agent_user.is_none());
-        assert!(args.fido_user.is_none());
-        assert_eq!(args.vmd_user.as_deref(), Some("drv-vmd"));
+        assert_eq!(args.vmd_user, "drv-vmd");
+        assert_eq!(args.vmd_exec, "drv-vmd");
         assert_eq!(args.net_broker_user.as_deref(), Some("drv-net"));
-        assert_eq!(args.agent_ask_socket, PathBuf::from("/run/drv/agent-ask.sock"));
-        assert_eq!(args.fido_ask_socket, PathBuf::from("/run/drv/fido-ask.sock"));
+        assert_eq!(
+            args.agent_ask_socket,
+            PathBuf::from("/run/drv/agent-ask.sock")
+        );
+        assert_eq!(
+            args.fido_ask_socket,
+            PathBuf::from("/run/drv/fido-ask.sock")
+        );
+
+        // Legacy drv 1.0 flags must be rejected.
+        assert!(Args::try_parse_from(["drv-supervisor", "--drv2"]).is_err());
+        assert!(Args::try_parse_from(["drv-supervisor", "--appd-exec", "drv-appd"]).is_err());
     }
 
     #[test]
-    fn apply_drv2_wiring_injects_flags_and_env_without_duplicating() {
+    fn apply_wiring_injects_flags_and_env_without_duplicating() {
         let dummy = |name: &str, argv: &[&str]| Service {
             name: name.to_owned(),
             uid: 1000,
@@ -1434,7 +939,6 @@ mod tests {
             network: false,
             cgroups: false,
             writable_sys: false,
-            nix_daemon: false,
         };
         let mut compositor = dummy("compositor", &["niri"]);
         let mut shell = dummy("drv-shell", &["drv-shell"]);
@@ -1442,7 +946,7 @@ mod tests {
         let mut cast = dummy("drv-cast", &["drv-cast"]);
         let mut vmd = dummy("drv-vmd", &["drv-vmd"]);
 
-        apply_drv2_wiring(
+        apply_wiring(
             &mut compositor,
             &mut shell,
             &mut files,
@@ -1456,25 +960,28 @@ mod tests {
             compositor.argv,
             vec!["niri", "--drv2-admin-sock", "/run/drv2/niri-admin.sock"]
         );
-        assert!(compositor
-            .env
-            .contains(&("DRV2_VMD_SOCK".to_owned(), "/run/drv2/vmd.sock".to_owned())));
-        assert_eq!(shell.argv, vec!["drv-shell", "--vmd-sock", "/run/drv2/vmd.sock"]);
+        assert!(compositor.env.contains(&(
+            "DRV2_VMD_SOCK".to_owned(),
+            "/run/drv2/vmd.sock".to_owned()
+        )));
+        assert_eq!(
+            shell.argv,
+            vec!["drv-shell", "--vmd-sock", "/run/drv2/vmd.sock"]
+        );
         assert_eq!(
             files.argv,
             vec![
                 "drv-files",
                 "--files",
                 "/data",
-                "--mode",
-                "reflink",
                 "--vmd-sock",
                 "/run/drv2/vmd.sock"
             ]
         );
-        assert!(cast
-            .env
-            .contains(&("DRV2_VMD_SOCK".to_owned(), "/run/drv2/vmd.sock".to_owned())));
+        assert!(cast.env.contains(&(
+            "DRV2_VMD_SOCK".to_owned(),
+            "/run/drv2/vmd.sock".to_owned()
+        )));
         assert!(vmd.env.contains(&(
             "DRV2_NIRI_ADMIN_SOCK".to_owned(),
             "/run/drv2/niri-admin.sock".to_owned()

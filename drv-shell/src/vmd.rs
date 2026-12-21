@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 pub const ENV_VMD_SOCK: &str = "DRV2_VMD_SOCK";
 
 /// Default `drv-vmd` socket path in drv 2.0.
-#[allow(dead_code)]
 pub const DEFAULT_VMD_SOCK: &str = "/run/drv2/vmd.sock";
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);

@@ -3,18 +3,18 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::{env, fs, io, mem, thread};
+use std::{env, io, mem, thread};
 
 use _server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationsMode;
 use anyhow::{bail, ensure, Context};
 use calloop::futures::Scheduler;
-use drv_policy::{AppPolicy, Global as PolicyGlobal, PolicyClient};
+use drv_policy::{AppPolicy, Global as PolicyGlobal};
 use niri_config::debug::PreviewRender;
 use niri_config::output::{HdrMode, MaxBpc};
 use niri_config::window_rule::VrrRule;
@@ -245,12 +245,6 @@ pub struct SavedKeyboardState {
 
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
-    /// Connection to the policy daemon; asked once per new connection, cached per UID.
-    /// `None` in pure `drv 2.0` mode when `drv-appd` is not running (non-VM clients fail closed).
-    pub policy: Option<PolicyClient>,
-    /// Our launch channel to drv-appd, from the supervisor's wire (`Attach::Appd`). The public
-    /// socket launches nothing; without this, spawn binds do nothing.
-    pub launcher: Option<PolicyClient>,
     /// `drv 2.0` admin socket guard (unlinks socket on drop).
     pub drv2_admin_socket: Option<crate::drv2::AdminSocketGuard>,
     /// Calloop token for the `drv 2.0` admin listener.
@@ -289,8 +283,6 @@ pub struct Niri {
     ///
     /// This is `None` when creating `Niri` without a Wayland socket.
     pub socket_name: Option<OsString>,
-    /// Absolute path of the world-connectable socket handed to launched apps.
-    pub apps_socket: Option<PathBuf>,
 
     pub start_time: Instant,
 
@@ -849,7 +841,6 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Config,
-        policy: Option<PolicyClient>,
         event_loop: LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
@@ -882,7 +873,6 @@ impl State {
 
         let mut niri = Niri::new(
             config.clone(),
-            policy,
             event_loop,
             stop_signal,
             display,
@@ -2716,7 +2706,6 @@ impl Niri {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Rc<RefCell<Config>>,
-        policy: Option<PolicyClient>,
         event_loop: LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
@@ -2729,7 +2718,7 @@ impl Niri {
         let (executor, scheduler) = calloop::futures::executor().unwrap();
 
         // Our peers, from the supervisor, already connected: drv-authd (without it nothing
-        // ever unlocks), the locker and drv-appd. Installed once `Niri` exists.
+        // ever unlocks), the shell, files, keys, and cast. Installed once `Niri` exists.
         let pending_attachments = crate::wire::take();
         if pending_attachments.is_empty() {
             error!("no peers from the supervisor: drv-authd can never unlock us");
@@ -3004,43 +2993,15 @@ impl Niri {
                     state.niri.insert_client(NewClient {
                         client,
                         restricted: false,
-                        identity: None,
+                        policy: None,
                     });
                 })
                 .unwrap();
             socket_name
         });
 
-        // A second, world-connectable socket for apps running as other UIDs, which cannot enter
-        // our XDG_RUNTIME_DIR: the supervisor's listener (fd `apps`, bound at /run/drv/wayland
-        // in every app's root) or, without a supervisor, a path from the environment. Anyone
-        // may connect; the policy decides what they get.
-        let apps_socket = create_wayland_socket
-            .then(|| match crate::wire::take_apps_listener() {
-                Some(listener) => Some((PathBuf::from("/run/drv/wayland"), Ok(listener))),
-                None => env::var_os(drv_policy::env::APPS_SOCKET)
-                    .map(PathBuf::from)
-                    .map(|path| {
-                        let listener = bind_apps_socket(&path);
-                        (path, listener)
-                    }),
-            })
-            .flatten()
-            .and_then(|(path, listener)| {
-                match listener.and_then(|listener| serve_apps_listener(&event_loop, listener)) {
-                    Ok(()) => {
-                        info!("listening on apps Wayland socket: {}", path.display());
-                        Some(path)
-                    }
-                    Err(err) => {
-                        warn!("error creating apps socket {}: {err:?}", path.display());
-                        None
-                    }
-                }
-            });
-
         // No IPC socket: a client that can act as the compositor would bypass every policy.
-        // Launching goes to the identity daemon directly; everything else is Wayland.
+        // Launching goes to drv-vmd; everything else is Wayland.
         let ipc_server: Option<IpcServer> = None;
 
         #[cfg(feature = "xdp-gnome-screencast")]
@@ -3091,7 +3052,6 @@ impl Niri {
             scheduler,
             stop_signal,
             socket_name,
-            apps_socket,
             display_handle,
             is_session_instance,
             start_time: Instant::now(),
@@ -3245,8 +3205,6 @@ impl Niri {
             #[cfg(feature = "xdp-gnome-screencast")]
             casting: screencasting,
 
-            policy,
-            launcher: None,
             drv2_admin_socket: None,
             drv2_admin_token: None,
             drv2_vm_listeners: HashMap::new(),
@@ -3264,9 +3222,9 @@ impl Niri {
         niri
     }
 
-    /// Asks `drv-vmd` (when `DRV2_VMD_SOCK` is set) or `drv-appd` (over our launch channel) to
-    /// start the named app. Only a name: arguments and environment come from the app's manifest,
-    /// so a key binding is just a launcher.
+    /// Asks `drv-vmd` (over `DRV2_VMD_SOCK`) to start the named app. Only a name:
+    /// arguments and environment come from the app's VM config, so a key binding is just a
+    /// launcher.
     pub fn launch(&mut self, command: Vec<String>) {
         let [app] = command.as_slice() else {
             warn!("spawn takes exactly one app name, got {command:?}");
@@ -3275,18 +3233,8 @@ impl Niri {
         let app = app.clone();
         if let Some(vmd_sock) = self.drv2_vmd_sock.clone() {
             crate::drv2::spawn_app(vmd_sock, app);
-            return;
-        }
-        let Some(launcher) = self.launcher.as_mut() else {
-            warn!("cannot launch {app:?}: no launch channel from the supervisor (yet)");
-            return;
-        };
-        // A key binding is the person asking: the window (a new one, or the running one of a
-        // `single` app) may come forward.
-        let token = self.activation_state.create_external_token(None).0.as_str().to_owned();
-        match launcher.launch(app.clone(), Some(token)) {
-            Ok(uid) => info!("launched {app:?} as uid {uid}"),
-            Err(err) => warn!("error launching {app:?}: {err}"),
+        } else {
+            warn!("cannot launch {app:?}: DRV2_VMD_SOCK is not set");
         }
     }
 
@@ -3438,32 +3386,11 @@ impl Niri {
         let NewClient {
             client,
             restricted,
-            identity,
+            policy,
         } = client;
 
-        // Identity is the peer UID; PIDs are reused and never used for this. A socket that
-        // arrived over D-Bus (the Mutter service channel) has no peer of its own, so the
-        // D-Bus side tells us the caller's UID. Any failure along the way fails closed: the
-        // client gets the nothing-optional policy.
-        let credentials_unknown = identity.is_some();
-        let uid = match identity {
-            Some(uid) => Ok(uid),
-            None => rustix::net::sockopt::socket_peercred(&client).map(|cred| cred.uid.as_raw()),
-        };
-        let policy = match (self.policy.as_mut(), uid) {
-            (Some(policy_client), Ok(uid)) => policy_client.lookup(uid).unwrap_or_else(|err| {
-                warn!("policy lookup for uid {uid} failed, treating as unknown: {err}");
-                Arc::new(AppPolicy::unknown())
-            }),
-            (None, Ok(uid)) => {
-                debug!("no policy daemon connected; treating uid {uid} as unknown");
-                Arc::new(AppPolicy::unknown())
-            }
-            (_, Err(err)) => {
-                warn!("error getting client credentials, treating as unknown: {err}");
-                Arc::new(AppPolicy::unknown())
-            }
-        };
+        // Any non-VM client without an explicit policy fails closed to `AppPolicy::unknown()`.
+        let policy = policy.unwrap_or_else(|| Arc::new(AppPolicy::unknown()));
         debug!("new client: policy {:?} (gpu: {})", policy.name, policy.gpu);
 
         let config = self.config.borrow();
@@ -3472,7 +3399,7 @@ impl Niri {
             can_view_decoration_globals: config.prefer_no_csd,
             primary_selection_disabled: config.clipboard.disable_primary,
             restricted,
-            credentials_unknown,
+            credentials_unknown: false,
             policy,
             vm: None,
         });
@@ -7233,13 +7160,6 @@ impl Niri {
         use crate::wire::Peer;
         match peer {
             Peer::Auth => self.install_auth(sock),
-            Peer::Appd => match PolicyClient::from_stream(sock.into()) {
-                Ok(client) => {
-                    info!("launch channel to drv-appd attached");
-                    self.launcher = Some(client);
-                }
-                Err(err) => warn!("the launch channel from the supervisor is broken: {err}"),
-            },
             Peer::ShellClient => self.insert_shell(sock),
             Peer::FilesClient => self.insert_layer_client(sock, "files"),
             Peer::Cast => self.install_portal(sock),
@@ -7357,7 +7277,6 @@ impl Niri {
                 name: "shell".to_owned(),
                 gpu: false,
                 globals: vec![PolicyGlobal::SessionLock, PolicyGlobal::LayerShell],
-                grants: Vec::new(),
                 icon: None,
                 agent: false,
                 fido: Vec::new(),
@@ -7384,7 +7303,6 @@ impl Niri {
                 name: name.to_owned(),
                 gpu: false,
                 globals: vec![PolicyGlobal::LayerShell],
-                grants: Vec::new(),
                 icon: None,
                 agent: false,
                 fido: Vec::new(),
@@ -7921,41 +7839,7 @@ impl Niri {
     }
 }
 
-fn bind_apps_socket(path: &Path) -> anyhow::Result<UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
-    Ok(listener)
-}
-
-fn serve_apps_listener(
-    event_loop: &LoopHandle<'static, State>,
-    listener: UnixListener,
-) -> anyhow::Result<()> {
-    listener.set_nonblocking(true)?;
-    let source = Generic::new(listener, Interest::READ, Mode::Level);
-    event_loop.insert_source(source, |_, listener, state| {
-        loop {
-            match listener.accept() {
-                Ok((client, _)) => state.niri.insert_client(NewClient {
-                    client,
-                    restricted: false,
-                    identity: None,
-                }),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    warn!("error accepting on the apps socket: {err}");
-                    break;
-                }
-            }
-        }
-        Ok(PostAction::Continue)
-    })?;
-    Ok(())
-}
-
-/// Whether `surface` belongs to the client drv-appd named `host`: the host workspace's
+/// Whether `surface` belongs to the client named `host`: the host workspace's
 /// terminal, whose windows are never in the layout (`crate::host`).
 pub fn is_host_surface(surface: &WlSurface) -> bool {
     use smithay::reexports::wayland_server::Resource as _;
@@ -7977,9 +7861,8 @@ pub fn client_allows(global: PolicyGlobal) -> impl Fn(&Client) -> bool + Clone +
 pub struct NewClient {
     pub client: UnixStream,
     pub restricted: bool,
-    /// The peer's UID when the socket cannot tell us (it came over D-Bus); `None` means read
-    /// it from the socket.
-    pub identity: Option<u32>,
+    /// Optional explicit policy (used by tests); `None` fails closed to `AppPolicy::unknown()`.
+    pub policy: Option<Arc<AppPolicy>>,
 }
 
 pub struct ClientState {

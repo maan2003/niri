@@ -9,8 +9,8 @@ eval "$(grep -E '^\s*export ' "$INNER" | sed 's/^ *//')"
 cd "$state/repo"
 git log --oneline -1
 cargo build --release --locked --target aarch64-unknown-linux-gnu --no-default-features \
-  --features drv-shell/service --features drv-files/service --features drv-cast/service \
-  -p drv-supervisor -p drv-appd -p drv-forker -p drv-init -p drv-dbus-shim -p drv-seat -p drv-auth \
+  --features drv-shell/service --features drv-files/service --features drv-cast/service --features drv-fido/service \
+  -p drv-supervisor -p drv-dbus-shim -p drv-seat -p drv-auth \
   -p drv-shell -p drv-files -p drv-cast -p drv-agent -p drv-fido -p drv-keys 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading|Checking)'
 out=${OUT:-$state/drv-out}
 rm -rf "$out"; mkdir -p "$out/bin"

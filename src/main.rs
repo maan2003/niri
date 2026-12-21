@@ -15,7 +15,6 @@ use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
 use clap_complete_nushell::Nushell;
 use directories::ProjectDirs;
-use drv_policy::PolicyClient;
 use niri::cli::{Cli, CompletionShell, Sub};
 #[cfg(feature = "dbus")]
 use niri::dbus;
@@ -217,13 +216,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
 
     let drv2_admin_sock = niri::drv2::admin_sock_path(cli.drv2_admin_sock);
-    let policy = if drv2_admin_sock.is_some() {
-        try_connect_policy_once()
-    } else {
-        Some(connect_policy())
-    };
+    let headless = cli.headless
+        || env::var_os("NIRI_HEADLESS")
+            .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
     if !niri::wire::init() {
-        if drv2_admin_sock.is_some() {
+        if drv2_admin_sock.is_some() || headless {
             info!("drv2: running without drv-supervisor LISTEN_FDS");
         } else {
             error!(
@@ -247,13 +244,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Increase the buffer size so that it's harder to crash a frozen client with a 1000 Hz mouse.
     set_default_max_buffer_size(&display, 1024 * 1024);
 
-    let headless = cli.headless
-        || env::var_os("NIRI_HEADLESS")
-            .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
-
     let mut state = State::new(
         config,
-        policy,
         event_loop.handle(),
         event_loop.get_signal(),
         display,
@@ -334,7 +326,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     watcher::setup(&mut state, &config_path, config_includes);
 
-    // The compositor does not spawn processes; drv-appd launches apps for it.
+    // The compositor does not spawn processes; drv-vmd launches apps for it.
     if !cli.command.is_empty() {
         state.niri.launch(
             cli.command
@@ -343,8 +335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect(),
         );
     }
-    // Autostart is drv-appd's job (`autostart` in the manifest): the compositor
-    // does not decide what runs.
+    // Autostart is drv-vmd's job: the compositor does not decide what runs.
     for elem in spawn_at_startup {
         spawn_disabled(&format!("spawn-at-startup {:?}", elem.command));
     }
@@ -457,57 +448,6 @@ fn config_path(cli_path: Option<PathBuf>) -> ConfigPath {
     } else {
         // Couldn't find the home directory, or whatever.
         ConfigPath::Explicit(system_path)
-    }
-}
-
-/// In `drv 2.0` mode (`--drv2-admin-sock` / `DRV2_NIRI_ADMIN_SOCK`), `drv-appd` is optional:
-/// VM clients carry unforgeable identity from their per-VM listener FD, while any non-VM client
-/// fails closed to `AppPolicy::unknown()` if `drv-appd` is absent.
-fn try_connect_policy_once() -> Option<PolicyClient> {
-    let path = env::var_os(drv_policy::env::APPD_SOCKET)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/drv/appd.sock"));
-    match PolicyClient::connect(path.clone()) {
-        Ok(policy) => {
-            info!("connected to drv-appd at {}", path.display());
-            Some(policy)
-        }
-        Err(err) => {
-            info!(
-                "drv2 mode: drv-appd not available at {} ({err}); non-VM clients fail closed",
-                path.display()
-            );
-            None
-        }
-    }
-}
-
-/// Socket from `DRV_APPD_SOCKET`, else `/run/drv/appd.sock`. Nobody may do anything
-/// unless the daemon says so, so no daemon means no compositor.
-fn connect_policy() -> PolicyClient {
-    let path = env::var_os(drv_policy::env::APPD_SOCKET)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/drv/appd.sock"));
-    // At boot the daemon may still be coming up; give it a moment before failing.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut result = PolicyClient::connect(path.clone());
-    while result.is_err() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        result = PolicyClient::connect(path.clone());
-    }
-    match result {
-        Ok(policy) => {
-            info!("connected to drv-appd at {}", path.display());
-            policy
-        }
-        Err(err) => {
-            error!(
-                "error connecting to drv-appd at {}: {err}; \
-                 run drv-supervisor or set DRV_APPD_SOCKET",
-                path.display()
-            );
-            std::process::exit(1);
-        }
     }
 }
 

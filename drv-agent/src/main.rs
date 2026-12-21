@@ -1,20 +1,18 @@
-//! The ssh agent, a supervisor service (or a `sys-vault` VM service in drv 2.0). OpenSSH's
-//! ssh-agent runs here, as this uid, with the authenticators' hidraw nodes (a udev rule makes
-//! them ours) and its socket in our private `/tmp`. This process fronts it on the public
-//! socket (`/run/drv/agent`, in every app's root) or on `AF_VSOCK` (`--vsock-listen`) /
-//! `AF_UNIX` (`--unix-listen`) in vault mode.
+//! The ssh agent, a `sys-vault` VM service. OpenSSH's ssh-agent runs here, as this uid,
+//! with the authenticators' hidraw nodes (a udev rule makes them ours) and its socket in our
+//! private `/tmp`. This process fronts it on `AF_VSOCK` (`--vsock-listen`) or `AF_UNIX`
+//! (`--unix-listen`).
 //!
-//! In supervisor mode, every connection is checked on `SO_PEERCRED` against `drv-appd` /
-//! `drv-vmd`. In vault mode, Dom0 `drv-vmd` writes a newline-terminated JSON header
+//! Dom0 `drv-vmd` writes a newline-terminated JSON header
 //! (`{"uid":...,"app":...,"agent":...,"fido":[...]}\n`) before forwarding the SSH agent
 //! stream, and connections without `agent == true` are refused.
 //!
 //! The authenticator's PIN never passes through an app. When a granted app lists or signs
 //! while the agent holds no keys and an authenticator is plugged in, the door asks the
-//! person at the shell (fd `shell` or `--shell-sock`) and loads the resident keys with
-//! `ssh-add -K` itself. ssh-agent's own prompts while signing (the PIN of a verify-required
-//! key, a touch) come the same way: we are its askpass, reaching the door over a socket in
-//! our `/tmp`. WebAuthn on the same authenticators is drv-fido's door, a process of its own.
+//! person at Dom0 `drv-shell` (`--shell-sock`) and loads the resident keys with `ssh-add -K`
+//! itself. ssh-agent's own prompts while signing (the PIN of a verify-required key, a touch)
+//! come the same way: we are its askpass, reaching the door over a socket in our `/tmp`.
+//! WebAuthn on the same authenticators is drv-fido's door, a process of its own.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Read as _, Write as _};
@@ -26,8 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use drv_os::fds::Kind;
-use drv_policy::door::{self, Door as Appd};
+use drv_policy::door;
 use drv_shell::ask::Client as Shell;
 
 const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
@@ -55,16 +52,15 @@ enum Cmd {
         ssh_agent: PathBuf,
         #[arg(long)]
         ssh_add: PathBuf,
-        /// `sys-vault` VM mode: listen on `AF_VSOCK` (`VMADDR_CID_ANY`) on this port.
-        #[arg(long, conflicts_with = "unix_listen")]
+        /// Listen on `AF_VSOCK` (`VMADDR_CID_ANY`) on this port.
+        #[arg(long, conflicts_with = "unix_listen", required_unless_present = "unix_listen")]
         vsock_listen: Option<u32>,
-        /// `sys-vault` / test mode: listen on an `AF_UNIX` `SOCK_STREAM` socket at this path.
-        #[arg(long, conflicts_with = "vsock_listen")]
+        /// Listen on an `AF_UNIX` `SOCK_STREAM` socket at this path.
+        #[arg(long, conflicts_with = "vsock_listen", required_unless_present = "vsock_listen")]
         unix_listen: Option<PathBuf>,
-        /// Connect to `drv-shell`'s ask socket at this `AF_UNIX` `SOCK_STREAM` path instead of
-        /// taking the supervisor `shell` FD.
+        /// Path to `drv-shell`'s `agent-ask` `AF_UNIX` `SOCK_STREAM` socket.
         #[arg(long)]
-        shell_sock: Option<PathBuf>,
+        shell_sock: PathBuf,
     },
 }
 
@@ -100,7 +96,7 @@ fn main() {
             &ssh_add,
             vsock_listen,
             unix_listen.as_deref(),
-            shell_sock.as_deref(),
+            &shell_sock,
         ),
     };
     if let Err(err) = result {
@@ -161,46 +157,19 @@ fn serve(
     ssh_add: &Path,
     vsock_listen: Option<u32>,
     unix_listen: Option<&Path>,
-    shell_sock: Option<&Path>,
+    shell_sock: &Path,
 ) -> Result<(), String> {
     let vault_listener = if let Some(port) = vsock_listen {
-        Some(VaultListener::Vsock(
+        VaultListener::Vsock(
             drv_os::vsock::listen(port).map_err(|e| format!("vsock port {port}: {e}"))?,
-        ))
+        )
     } else if let Some(path) = unix_listen {
-        Some(VaultListener::Unix(bind_unix_listener(path)?))
+        VaultListener::Unix(bind_unix_listener(path)?)
     } else {
-        None
+        return Err("one of --vsock-listen or --unix-listen is required".to_owned());
     };
 
-    let (shell_fd, supervisor_listener, appd) = if vault_listener.is_some() {
-        let shell_fd = match shell_sock {
-            Some(path) => connect_shell_sock(path)?,
-            None => {
-                let mut fds =
-                    drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
-                fds.socket("shell", Kind::Stream)
-                    .or_else(|_| fds.socket("shell", Kind::SeqPacket))
-                    .map_err(|e| e.to_string())?
-            }
-        };
-        (shell_fd, None, None)
-    } else {
-        let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
-        let shell_fd = match shell_sock {
-            Some(path) => connect_shell_sock(path)?,
-            None => fds
-                .socket("shell", Kind::SeqPacket)
-                .or_else(|_| fds.socket("shell", Kind::Stream))
-                .map_err(|e| e.to_string())?,
-        };
-        // The door (`/run/drv/agent`, in every app's root), bound by the supervisor before the
-        // set started: an app started meanwhile waits in the backlog instead of finding no
-        // socket. The door is the uid check below, not a mode: apps of any uid may connect.
-        let listener = fds.listener("listener").map_err(|e| e.to_string())?;
-        let appd = Arc::new(Appd::open().map_err(|e| format!("drv-appd: {e}"))?);
-        (shell_fd, Some(listener), Some(appd))
-    };
+    let shell_fd = connect_shell_sock(shell_sock)?;
 
     let _ = fs::remove_file(ASKPASS);
     let askpass = UnixListener::bind(ASKPASS).map_err(|e| format!("{ASKPASS}: {e}"))?;
@@ -227,7 +196,7 @@ fn serve(
         std::thread::sleep(Duration::from_millis(20));
     }
     let shell = Shell::start(shell_fd, "drv-agent")?;
-    drv_os::say!("drv-agent: serving the doors");
+    drv_os::say!("drv-agent: serving the vault door");
     let door = Arc::new(Door {
         private: private.to_owned(),
         ssh_add: ssh_add.to_owned(),
@@ -238,58 +207,17 @@ fn serve(
     let asked = door.clone();
     std::thread::spawn(move || asked.serve_askpass(askpass));
 
-    if let Some(listener) = vault_listener {
-        loop {
-            let stream = match listener.accept() {
-                Ok(stream) => stream,
-                Err(err) => {
-                    drv_os::say!("drv-agent: accept: {err}");
-                    continue;
-                }
-            };
-            let door = door.clone();
-            std::thread::spawn(move || door.vault_client(stream));
-        }
-    }
-
-    let listener = supervisor_listener.expect("supervisor listener present in non-vault mode");
-    let appd = appd.expect("appd present in non-vault mode");
-    for stream in listener.incoming() {
-        let stream = match stream {
+    loop {
+        let stream = match vault_listener.accept() {
             Ok(stream) => stream,
             Err(err) => {
                 drv_os::say!("drv-agent: accept: {err}");
                 continue;
             }
         };
-        let uid = match door::peer_uid(&stream) {
-            Ok(uid) => uid,
-            Err(err) => {
-                drv_os::say!("drv-agent: peer credentials: {err}");
-                continue;
-            }
-        };
-        // drv-appd's record for the uid says whether it may knock, and names it for the
-        // person's prompts.
-        let app = match appd.who(uid) {
-            Ok(policy) if policy.agent => policy.name.clone(),
-            Ok(_) => {
-                drv_os::say!("drv-agent: refused uid {uid}");
-                continue;
-            }
-            Err(err) => {
-                drv_os::say!("drv-agent: refused uid {uid}: {err}");
-                continue;
-            }
-        };
         let door = door.clone();
-        std::thread::spawn(move || {
-            if let Err(err) = door.client(&app, uid, stream) {
-                drv_os::say!("drv-agent: {app} (uid {uid}): {err}");
-            }
-        });
+        std::thread::spawn(move || door.vault_client(stream));
     }
-    Ok(())
 }
 
 struct Door {
@@ -582,10 +510,11 @@ mod tests {
             } => {
                 assert_eq!(vsock_listen, Some(6001));
                 assert_eq!(unix_listen, None);
-                assert_eq!(shell_sock, Some(PathBuf::from("/run/drv/agent-ask.sock")));
+                assert_eq!(shell_sock, PathBuf::from("/run/drv/agent-ask.sock"));
             }
         }
 
+        // Mutually exclusive listeners rejected.
         assert!(Args::try_parse_from([
             "drv-agent",
             "serve",
@@ -597,6 +526,34 @@ mod tests {
             "6001",
             "--unix-listen",
             "/tmp/agent.sock",
+            "--shell-sock",
+            "/run/drv/agent-ask.sock",
+        ])
+        .is_err());
+
+        // Missing listener rejected.
+        assert!(Args::try_parse_from([
+            "drv-agent",
+            "serve",
+            "--ssh-agent",
+            "/bin/ssh-agent",
+            "--ssh-add",
+            "/bin/ssh-add",
+            "--shell-sock",
+            "/run/drv/agent-ask.sock",
+        ])
+        .is_err());
+
+        // Missing --shell-sock rejected.
+        assert!(Args::try_parse_from([
+            "drv-agent",
+            "serve",
+            "--ssh-agent",
+            "/bin/ssh-agent",
+            "--ssh-add",
+            "/bin/ssh-add",
+            "--vsock-listen",
+            "6001",
         ])
         .is_err());
     }

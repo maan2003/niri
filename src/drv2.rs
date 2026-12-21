@@ -95,7 +95,6 @@ impl VmIdentity {
             name: self.app.clone(),
             gpu,
             globals: parsed,
-            grants: Vec::new(),
             icon: None,
             agent: false,
             fido: Vec::new(),

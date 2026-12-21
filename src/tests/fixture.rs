@@ -1,12 +1,12 @@
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
-use drv_policy::{daemon, AppPolicy, PolicyClient, PolicyFile, PolicyStore};
+use drv_policy::AppPolicy;
 use niri_config::Config;
 use smithay::output::Output;
 
@@ -14,27 +14,11 @@ use super::client::{Client, ClientId};
 use super::server::Server;
 use crate::niri::{NewClient, Niri};
 
-/// A policy daemon on a thread, driven over a socket pair like the real one.
-pub fn serve_policy(file: PolicyFile) -> PolicyClient {
-    let store = PolicyStore::new(file).unwrap();
-    let (ours, theirs) = UnixStream::pair().unwrap();
-    let me = rustix::process::getuid().as_raw();
-    thread::spawn(move || daemon::serve_connection(theirs, me, &store as &dyn daemon::Handler));
-    PolicyClient::from_stream(ours).unwrap()
-}
-
-/// Every UID gets every global and grant: the compositor as it was without policy.
-pub fn trust_everyone() -> PolicyClient {
-    serve_policy(PolicyFile {
-        default: AppPolicy::everything("test"),
-        apps: Vec::new(),
-    })
-}
-
 pub struct Fixture {
     pub event_loop: EventLoop<'static, State>,
     pub handle: LoopHandle<'static, State>,
     pub state: State,
+    default_policy: Option<Arc<AppPolicy>>,
 }
 
 pub struct State {
@@ -48,22 +32,22 @@ impl Fixture {
     }
 
     pub fn with_config(config: Config) -> Self {
-        Self::with_policy(config, trust_everyone())
+        Self::with_policy(config, AppPolicy::everything("test"))
     }
 
-    pub fn with_policy(config: Config, policy: PolicyClient) -> Self {
-        Self::with_optional_policy(config, Some(policy))
+    pub fn with_policy(config: Config, policy: AppPolicy) -> Self {
+        Self::with_optional_policy(config, Some(Arc::new(policy)))
     }
 
     pub fn without_policy(config: Config) -> Self {
         Self::with_optional_policy(config, None)
     }
 
-    fn with_optional_policy(config: Config, policy: Option<PolicyClient>) -> Self {
+    fn with_optional_policy(config: Config, default_policy: Option<Arc<AppPolicy>>) -> Self {
         let event_loop = EventLoop::try_new().unwrap();
         let handle = event_loop.handle();
 
-        let server = Server::with_policy(config, policy);
+        let server = Server::with_config(config);
         let fd = server.event_loop.as_fd().try_clone_to_owned().unwrap();
         let source = Generic::new(fd, Interest::READ, Mode::Level);
         handle
@@ -82,6 +66,7 @@ impl Fixture {
             event_loop,
             handle,
             state,
+            default_policy,
         }
     }
 
@@ -109,8 +94,8 @@ impl Fixture {
     pub fn niri_focus_output(&mut self, n: u8) {
         let niri = &mut self.state.server.state.niri;
         let idx = usize::from(n - 1);
-        let output = niri.global_space.outputs().nth(idx).unwrap();
-        niri.layout.focus_output(output);
+        let output = niri.global_space.outputs().nth(idx).unwrap().clone();
+        niri.layout.focus_output(&output);
     }
 
     pub fn niri_complete_animations(&mut self) {
@@ -128,10 +113,11 @@ impl Fixture {
 
     pub fn add_client(&mut self) -> ClientId {
         let (sock1, sock2) = UnixStream::pair().unwrap();
+        let policy = self.default_policy.clone();
         self.niri().insert_client(NewClient {
             client: sock1,
             restricted: false,
-            identity: None,
+            policy,
         });
 
         self.attach_client_stream(sock2)

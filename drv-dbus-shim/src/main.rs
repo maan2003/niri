@@ -2,9 +2,9 @@
 //! the desktop names apps expect (`org.freedesktop.portal.Desktop`,
 //! `org.freedesktop.Notifications`), answers what it can itself (settings, versions) and
 //! turns the rest into the set's own wires: files to drv-files, screens and cameras to
-//! drv-cast, notifications to drv-shell, URIs to drv-appd, WebAuthn (linux-credentials'
+//! drv-cast, notifications to drv-shell, URIs to drv-vmd, WebAuthn (linux-credentials'
 //! portal API, `xyz.iinuwa.credentialsd.Credentials`) to drv-fido's door. Each of those keys the
-//! connection on this uid; the shim is compatibility, never a boundary. Whatever an app
+//! connection on this VM's identity; the shim is compatibility, never a boundary. Whatever an app
 //! does to this process, it gains only the ability to speak those wires directly, which it
 //! could anyway. D-Bus ends here.
 
@@ -21,7 +21,6 @@ use drv_cast::wire::{Cursor, FromCast, Source, ToCast};
 use drv_dbus_shim::{sender_component, NOTIFICATIONS_NAME, NOTIFICATIONS_PATH, PORTAL_NAME, PORTAL_PATH};
 use drv_fido::wire::{Reply as FidoReply, Request as FidoRequest};
 use drv_files::wire::{FromFiles, Kind as Chooser, ToFiles};
-use drv_policy::PolicyClient;
 use drv_policy::seq;
 use drv_shell::notify::{FromShell, ToShell};
 use serde::Serialize;
@@ -71,12 +70,9 @@ struct Args {
     /// drv-shell's notification socket.
     #[arg(long, default_value = drv_shell::notify::SOCKET)]
     notify: PathBuf,
-    /// drv-appd's public socket, for OpenURI (drv 1.0).
-    #[arg(long, env = "DRV_APPD_SOCKET", default_value = "/run/drv/appd.sock")]
-    appd: PathBuf,
-    /// drv-vmd's control socket, for OpenURI (drv 2.0).
-    #[arg(long, env = "DRV2_VMD_SOCK")]
-    vmd_sock: Option<PathBuf>,
+    /// drv-vmd's control socket, for OpenURI.
+    #[arg(long, env = "DRV2_VMD_SOCK", default_value = "/run/drv/vmd.sock")]
+    vmd_sock: PathBuf,
     /// drv-fido's door.
     #[arg(long, default_value = drv_fido::wire::SOCKET)]
     fido: PathBuf,
@@ -105,11 +101,6 @@ fn run(args: Args) -> anyhow::Result<()> {
     bus.request_name(NOTIFICATIONS_NAME)?;
     bus.request_name(PORTAL_NAME)?;
     bus.request_name(CREDENTIALS_NAME)?;
-    // Taken before the app runs, so it neither inherits the line nor reads that it has one.
-    if let Some((line, name)) = deliveries()? {
-        let bus = bus.clone();
-        std::thread::spawn(move || receive(&bus, line, &name));
-    }
 
     let shim = Arc::new(Shim {
         bus,
@@ -117,7 +108,6 @@ fn run(args: Args) -> anyhow::Result<()> {
             files: args.files,
             cast: args.cast,
             notify: args.notify,
-            appd: args.appd,
             vmd_sock: args.vmd_sock,
             fido: args.fido,
         },
@@ -316,8 +306,7 @@ struct Paths {
     files: PathBuf,
     cast: PathBuf,
     notify: PathBuf,
-    appd: PathBuf,
-    vmd_sock: Option<PathBuf>,
+    vmd_sock: PathBuf,
     fido: PathBuf,
 }
 
@@ -940,7 +929,7 @@ impl Shim {
         Ok(reply)
     }
 
-    /// `OpenURI`: drv-appd starts the manifest handler; no prompt. `writable`, `ask` and
+    /// `OpenURI`: `drv-vmd` starts the configured handler; no prompt. `writable`, `ask` and
     /// the parent window are ignored. Its own connection, on its own thread: the answer
     /// waits on a launch.
     fn open_uri(self: &Arc<Self>, msg: &Message, hdr: &Header<'_>, member: &str) -> anyhow::Result<Ours> {
@@ -951,45 +940,17 @@ impl Shim {
         let (_parent, uri, options): (String, String, HashMap<String, OwnedValue>) =
             msg.body().deserialize().context("OpenURI arguments")?;
         let handle = handle_for(msg, &caller, &options, "handle_token");
-        // The opener's xdg-activation token (version 4's option; older apps send none): the
-        // handler's window may come forward with it.
-        let token = options.get("activation_token").cloned().and_then(|v| String::try_from(v).ok());
         self.bus.send(&Message::method_return(hdr)?.build(&ObjectPath::try_from(handle.as_str())?)?)?;
         let shim = self.clone();
         std::thread::spawn(move || {
-            let vmd_path = shim.paths.vmd_sock.clone().or_else(|| {
-                let default = Path::new("/run/drv/vmd.sock");
-                if default.exists() {
-                    Some(default.to_path_buf())
-                } else if shim.paths.appd.file_name().is_some_and(|n| n == "vmd.sock") {
-                    Some(shim.paths.appd.clone())
-                } else {
-                    None
+            let code = match drv_policy::door::vmd_open_uri(&shim.paths.vmd_sock, &uri) {
+                Ok(()) => {
+                    drv_os::say!("drv-dbus-shim: {uri:?} opened via drv-vmd");
+                    0
                 }
-            });
-            let code = if let Some(vmd) = vmd_path {
-                match drv_policy::door::vmd_open_uri(&vmd, &uri) {
-                    Ok(()) => {
-                        drv_os::say!("drv-dbus-shim: {uri:?} opened via drv-vmd");
-                        0
-                    }
-                    Err(err) => {
-                        drv_os::say!("drv-dbus-shim: OpenURI via drv-vmd: {err}");
-                        2
-                    }
-                }
-            } else {
-                let opened = PolicyClient::connect(shim.paths.appd.clone())
-                    .and_then(|mut appd| appd.open(uri.clone(), token));
-                match opened {
-                    Ok(uid) => {
-                        drv_os::say!("drv-dbus-shim: {uri:?} opens as uid {uid}");
-                        0
-                    }
-                    Err(err) => {
-                        drv_os::say!("drv-dbus-shim: OpenURI: {err}");
-                        2
-                    }
+                Err(err) => {
+                    drv_os::say!("drv-dbus-shim: OpenURI via drv-vmd: {err}");
+                    2
                 }
             };
             if let Err(err) = shim.respond(&handle, &caller, code, HashMap::new()) {
@@ -1047,83 +1008,6 @@ impl Shim {
             other => error(hdr, UNKNOWN_METHOD, format!("no {other} on {NOTIFICATIONS_NAME}"))?,
         }))
     }
-}
-
-// ---------------------------------------------------------------- deliveries
-
-const APPLICATION: &str = "org.freedesktop.Application";
-/// How long the app may take to own its name, from its start to the first delivery's
-/// call, or between calls.
-const APPEARS: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// A `single` app's deliveries line, from drv-init, and the bus name to deliver to, both
-/// from drv-appd. Close-on-exec from here on, and out of the environment: the app gets
-/// neither. None for an app that is not `single`.
-fn deliveries() -> anyhow::Result<Option<(OwnedFd, String)>> {
-    use std::os::fd::FromRawFd as _;
-    let fd = std::env::var_os(drv_os::fds::DELIVERIES_ENV);
-    let name = std::env::var(drv_os::fds::SINGLE_ENV).ok();
-    std::env::remove_var(drv_os::fds::DELIVERIES_ENV);
-    std::env::remove_var(drv_os::fds::SINGLE_ENV);
-    let (Some(fd), Some(name)) = (fd, name) else {
-        return Ok(None);
-    };
-    let raw: i32 = fd.to_str().and_then(|s| s.parse().ok()).filter(|n| *n > 2).context("the deliveries fd")?;
-    // SAFETY: drv-init put the line on this number for us, and nothing else here uses it.
-    let line = unsafe { OwnedFd::from_raw_fd(raw) };
-    rustix::io::fcntl_setfd(&line, rustix::io::FdFlags::CLOEXEC).context("the deliveries fd")?;
-    Ok(Some((line, name)))
-}
-
-/// A `single` app's deliveries (`drv_policy::rpc::Delivery`): drv-appd sends this app's
-/// opens and launches down `line` while it runs, and they go to the app as
-/// `org.freedesktop.Application` calls on `name`, in order, as the desktop entry spec's
-/// D-Bus activation has them. What comes before the app owns the name waits for it.
-fn receive(bus: &Connection, line: OwnedFd, name: &str) {
-    loop {
-        let delivery = match seq::recv::<drv_policy::rpc::Delivery>(&line) {
-            Ok((delivery, _)) => delivery,
-            Err(err) => {
-                drv_os::say!("drv-dbus-shim: drv-appd's deliveries ended: {err}");
-                return;
-            }
-        };
-        if let Err(err) = call_app(bus, name, &delivery) {
-            drv_os::say!("drv-dbus-shim: {delivery:?} to {name}: {err:#}");
-        }
-    }
-}
-
-/// One delivery, as a call to the app on `name`, once it owns it.
-fn call_app(bus: &Connection, name: &str, delivery: &drv_policy::rpc::Delivery) -> anyhow::Result<()> {
-    let dbus = zbus::blocking::fdo::DBusProxy::new(bus)?;
-    let bus_name = zbus::names::BusName::try_from(name)?;
-    let deadline = std::time::Instant::now() + APPEARS;
-    while !dbus.name_has_owner(bus_name.clone())? {
-        if std::time::Instant::now() > deadline {
-            bail!("nothing owns {name} after {APPEARS:?}");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let path = application_path(name);
-    let platform_data = |token: &Option<String>| -> HashMap<&'static str, Value<'static>> {
-        token.iter().map(|t| ("activation-token", Value::from(t.clone()))).collect()
-    };
-    match delivery {
-        drv_policy::rpc::Delivery::Open { uris, token } => {
-            bus.call_method(Some(name), path.as_str(), Some(APPLICATION), "Open", &(uris, platform_data(token)))?
-        }
-        drv_policy::rpc::Delivery::Activate { token } => {
-            bus.call_method(Some(name), path.as_str(), Some(APPLICATION), "Activate", &(platform_data(token),))?
-        }
-    };
-    Ok(())
-}
-
-/// The object path of `org.freedesktop.Application` for an app id: `/` and the name with
-/// dots as slashes and dashes as underscores (the desktop entry spec).
-fn application_path(name: &str) -> String {
-    format!("/{}", name.replace('.', "/").replace('-', "_"))
 }
 
 /// The WebAuthn JSON of a credentials request: `options["public_key"]`, a string.

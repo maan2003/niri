@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use calloop::EventLoop;
-use drv_policy::PolicyClient;
 use niri_config::Config;
 use smithay::reexports::wayland_server::Display;
 
@@ -13,13 +12,12 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn with_policy(config: Config, policy: Option<PolicyClient>) -> Self {
+    pub fn with_config(config: Config) -> Self {
         let event_loop = EventLoop::try_new().unwrap();
         let handle = event_loop.handle();
         let display = Display::new().unwrap();
         let state = State::new(
             config,
-            policy,
             handle.clone(),
             event_loop.get_signal(),
             display,

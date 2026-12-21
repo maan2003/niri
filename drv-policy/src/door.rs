@@ -1,7 +1,7 @@
-//! An app-facing service's door: a world-connectable `SOCK_SEQPACKET` or `SOCK_STREAM`
-//! socket (the supervisor made and bound it) where every connection is keyed on the peer
-//! UID (`SO_PEERCRED`) and on what `drv-appd` (drv 1.0) or `drv-vmd` (drv 2.0) says that
-//! UID is. The app never names itself, and an unknown UID is refused at accept.
+//! An app-facing service's door: a world-connectable `SOCK_STREAM` socket (bound by the
+//! supervisor) where every connection is keyed on the peer UID (`SO_PEERCRED`) and on what
+//! `drv-vmd` says that UID is. The app never names itself, and an unknown UID is refused at
+//! accept.
 //!
 //! In `sys-vault` VM mode (`drv-agent`, `drv-fido`), Dom0 `drv-vmd` authenticates the
 //! originating app VM and writes a single newline-terminated [`VaultPeer`] JSON header on
@@ -12,14 +12,14 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
-use crate::{AppPolicy, PolicyClient};
+use crate::AppPolicy;
 
 const VMD_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VAULT_HEADER_BYTES: usize = 16 * 1024;
@@ -29,13 +29,9 @@ pub fn peer_uid(sock: impl AsFd) -> io::Result<u32> {
     Ok(rustix::net::sockopt::socket_peercred(sock)?.uid.as_raw())
 }
 
-enum Backend {
-    Appd(Mutex<PolicyClient>),
-    Vmd(PathBuf),
-}
-
+/// Pure `drv-vmd` door for authenticating app peer UIDs on Dom0 services.
 pub struct Door {
-    backend: Backend,
+    vmd_sock: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -145,7 +141,6 @@ impl VaultPeer {
             name: self.app,
             gpu: false,
             globals: Vec::new(),
-            grants: Vec::new(),
             icon: None,
             agent: self.agent,
             fido: self.fido,
@@ -198,45 +193,14 @@ pub fn read_vault_peer(sock: impl AsFd) -> io::Result<(u32, AppPolicy)> {
 }
 
 impl Door {
-    /// Connects to `drv-vmd` when `DRV2_VMD_SOCK` is set (or `DRV_APPD_SOCKET` is unset
-    /// and `/run/drv2/vmd.sock` exists); otherwise connects to `drv-appd`'s public socket
-    /// (`DRV_APPD_SOCKET`, else `/run/drv/appd.sock`). Retries briefly on startup while
-    /// the daemon is coming up.
+    /// Connects to `drv-vmd` at `DRV2_VMD_SOCK` (or `/run/drv2/vmd.sock` by default).
+    /// Retries briefly on startup while `drv-vmd` is coming up.
     pub fn open() -> io::Result<Self> {
-        let vmd_path = std::env::var_os(crate::env::VMD_SOCK)
+        let path = std::env::var_os(crate::env::VMD_SOCK)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                if std::env::var_os(crate::env::APPD_SOCKET).is_none()
-                    && Path::new(crate::env::DEFAULT_VMD_SOCK).exists()
-                {
-                    Some(PathBuf::from(crate::env::DEFAULT_VMD_SOCK))
-                } else {
-                    None
-                }
-            });
-        if let Some(path) = vmd_path {
-            return Self::open_vmd(path);
-        }
-
-        let path = std::env::var_os(crate::env::APPD_SOCKET)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/drv/appd.sock"));
-        let mut tries = 0;
-        let appd = loop {
-            match PolicyClient::connect(path.clone()) {
-                Ok(appd) => break appd,
-                Err(err) if tries < 60 => {
-                    tries += 1;
-                    eprintln!("drv-appd not answering yet ({err}); retrying");
-                    thread::sleep(Duration::from_millis(500));
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        Ok(Self {
-            backend: Backend::Appd(Mutex::new(appd)),
-        })
+            .unwrap_or_else(|| PathBuf::from(crate::env::DEFAULT_VMD_SOCK));
+        Self::open_vmd(path)
     }
 
     /// Opens a `Door` backed directly by `drv-vmd` at `path`, retrying briefly on startup
@@ -246,9 +210,7 @@ impl Door {
         loop {
             match vmd_list(&path) {
                 Ok(_) => {
-                    return Ok(Self {
-                        backend: Backend::Vmd(path),
-                    });
+                    return Ok(Self { vmd_sock: path });
                 }
                 Err(err) if tries < 60 => {
                     tries += 1;
@@ -260,36 +222,24 @@ impl Door {
         }
     }
 
-    /// Who `uid` is, by `drv-appd` or `drv-vmd`. An unknown UID is an error: not an app.
+    /// Who `uid` is, by `drv-vmd`. An unknown UID is an error: not an app.
     pub fn who(&self, uid: u32) -> io::Result<Arc<AppPolicy>> {
-        match &self.backend {
-            Backend::Appd(appd) => {
-                let policy = appd.lock().unwrap().lookup(uid)?;
-                if *policy == AppPolicy::unknown() {
-                    return Err(io::Error::other(format!("uid {uid} is not an app")));
-                }
-                Ok(policy)
-            }
-            Backend::Vmd(path) => {
-                if uid == 0 {
-                    return Err(io::Error::other("uid 0 is not an app"));
-                }
-                let apps = vmd_list(path)?;
-                let app = apps
-                    .into_iter()
-                    .find(|a| a.uid == uid)
-                    .ok_or_else(|| io::Error::other(format!("uid {uid} is not an app")))?;
-                Ok(Arc::new(AppPolicy {
-                    name: app.name,
-                    gpu: app.gpu,
-                    globals: Vec::new(),
-                    grants: Vec::new(),
-                    icon: None,
-                    agent: app.agent,
-                    fido: app.fido,
-                }))
-            }
+        if uid == 0 {
+            return Err(io::Error::other("uid 0 is not an app"));
         }
+        let apps = vmd_list(&self.vmd_sock)?;
+        let app = apps
+            .into_iter()
+            .find(|a| a.uid == uid)
+            .ok_or_else(|| io::Error::other(format!("uid {uid} is not an app")))?;
+        Ok(Arc::new(AppPolicy {
+            name: app.name,
+            gpu: app.gpu,
+            globals: Vec::new(),
+            icon: None,
+            agent: app.agent,
+            fido: app.fido,
+        }))
     }
 
     /// Accepts forever: `on` runs on its own thread for each connection that is an app,
@@ -376,7 +326,6 @@ mod tests {
         assert!(term.agent);
         assert_eq!(term.fido, vec!["https://*".to_owned()]);
         assert!(term.globals.is_empty());
-        assert!(term.grants.is_empty());
         assert_eq!(term.icon, None);
 
         let notes = door.who(100104).unwrap();

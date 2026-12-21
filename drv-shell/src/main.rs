@@ -4,11 +4,12 @@
 //! The lock screen: draws and takes the PIN, drv-authd (fd `auth`) verifies it and tells the
 //! compositor; the compositor alone decides when the session is locked, and a dead shell
 //! leaves it locked and black. The app menu: the compositor pokes fd `poke` on
-//! `show-launcher`, the pick goes down the launch channel (fd `appd`) as a name. The
-//! person's prompts: drv-cast (fd `cast`), drv-agent (fd `agent`) and drv-fido (fd `fido`) ask over
-//! `drv_shell::ask`; the shell shows what it is told, one dialog at a time, none while
-//! locked. Notifications: apps connect to fd `listener` (`drv_shell::notify`), each keyed
-//! on its uid and drv-appd's word for it; the text is shown under the manifest name.
+//! `show-launcher`, and the pick is launched via `drv-vmd` (`--vmd-sock` / `DRV2_VMD_SOCK`).
+//! The person's prompts: drv-cast (fd `cast`), and `sys-vault`'s drv-agent / drv-fido
+//! (`agent-ask` / `fido-ask` stream listeners) ask over `drv_shell::ask`; the shell shows
+//! what it is told, one dialog at a time, none while locked. Notifications: apps connect to
+//! fd `listener` (`drv_shell::notify`), each keyed on its uid and `drv-vmd`'s word for it;
+//! the text is shown under the app's name.
 
 mod vmd;
 
@@ -21,14 +22,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use drv_os::fds::Kind;
-use drv_policy::door::Door;
+use drv_policy::clip;
 use drv_policy::seq;
-use drv_policy::{PolicyClient, clip};
 use drv_shell::ask::{self, Choice, Request, Response};
 use drv_shell::notify::{self, FromShell, ToShell};
 use vmd::VmdClient;
@@ -95,27 +94,11 @@ struct LockSurface {
 
 // ---------------------------------------------------------------- the menu
 
-enum Launcher {
-    Appd(PolicyClient),
-    Vmd(PathBuf),
-}
-
-impl Launcher {
-    fn apps(&mut self) -> io::Result<Vec<String>> {
-        match self {
-            Launcher::Appd(appd) => appd.apps(),
-            Launcher::Vmd(sock) => VmdClient::new(sock.clone())
-                .list_apps()
-                .map(|apps| apps.into_iter().filter(|a| a.menu).map(|a| a.name).collect()),
-        }
-    }
-}
-
 struct Menu {
     /// Up while this is; dropping it takes the surface down.
     layer: Option<LayerSurface>,
     size: (u32, u32),
-    launcher: Launcher,
+    vmd: VmdClient,
     apps: Vec<String>,
     filter: String,
     selected: usize,
@@ -152,18 +135,19 @@ impl Wire {
     }
 }
 
-/// Either a fixed supervisor socketpair (`Fixed`) or an accepted `SOCK_STREAM` ask
-/// connection from `sys-vault` (`Conn`).
+/// Either the fixed Dom0 `cast` socketpair or an accepted `SOCK_STREAM` ask connection
+/// from `sys-vault` (`agent-ask` / `fido-ask`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AskPeer {
-    Fixed(Wire),
+    Cast,
     Conn { wire: Wire, conn: u64 },
 }
 
 impl AskPeer {
     fn wire(self) -> Wire {
         match self {
-            AskPeer::Fixed(w) | AskPeer::Conn { wire: w, .. } => w,
+            AskPeer::Cast => Wire::Cast,
+            AskPeer::Conn { wire, .. } => wire,
         }
     }
 }
@@ -270,8 +254,6 @@ struct App {
     lock: Lock,
     menu: Menu,
     cast: OwnedFd,
-    agent: Option<OwnedFd>,
-    fido: Option<OwnedFd>,
     ask_conns: HashMap<u64, OwnedFd>,
     queue: VecDeque<Pending>,
     dialog: Option<Dialog>,
@@ -287,9 +269,7 @@ impl App {
 
     fn peer_fd(&self, peer: AskPeer) -> Option<&OwnedFd> {
         match peer {
-            AskPeer::Fixed(Wire::Cast) => Some(&self.cast),
-            AskPeer::Fixed(Wire::Agent) => self.agent.as_ref(),
-            AskPeer::Fixed(Wire::Fido) => self.fido.as_ref(),
+            AskPeer::Cast => Some(&self.cast),
             AskPeer::Conn { conn, .. } => self.ask_conns.get(&conn),
         }
     }
@@ -447,7 +427,12 @@ impl App {
         if self.menu.layer.is_some() || self.is_locked() {
             return;
         }
-        self.menu.apps = match self.menu.launcher.apps() {
+        self.menu.apps = match self
+            .menu
+            .vmd
+            .list_apps()
+            .map(|apps| apps.into_iter().filter(|a| a.menu).map(|a| a.name).collect())
+        {
             Ok(apps) => apps,
             Err(err) => {
                 drv_os::say!("drv-shell: asking for the apps: {err}");
@@ -478,19 +463,13 @@ impl App {
         let Some(name) = name else {
             return;
         };
-        match &mut self.menu.launcher {
-            Launcher::Appd(appd) => match appd.launch(name.clone(), None) {
-                Ok(uid) => drv_os::say!("drv-shell: launched {name:?} as uid {uid}"),
-                Err(err) => drv_os::say!("drv-shell: launching {name:?}: {err}"),
-            },
-            Launcher::Vmd(sock) => match VmdClient::new(sock.clone()).spawn(&name) {
-                Ok(reply) => drv_os::say!(
-                    "drv-shell: spawned {name:?} via drv-vmd (vm_id={:?}, pid={:?})",
-                    reply.vm_id,
-                    reply.pid
-                ),
-                Err(err) => drv_os::say!("drv-shell: spawning {name:?} via drv-vmd: {err}"),
-            },
+        match self.menu.vmd.spawn(&name) {
+            Ok(reply) => drv_os::say!(
+                "drv-shell: spawned {name:?} via drv-vmd (vm_id={:?}, pid={:?})",
+                reply.vm_id,
+                reply.pid
+            ),
+            Err(err) => drv_os::say!("drv-shell: spawning {name:?} via drv-vmd: {err}"),
         }
     }
 
@@ -1151,11 +1130,6 @@ fn notify_conn(tx: Sender<Event>, sock: OwnedFd, uid: u32, app: String) {
     let _ = tx.send(Event::Gone { conn });
 }
 
-enum NotifyAuth {
-    Appd(Arc<Door>),
-    Vmd(VmdClient),
-}
-
 fn serve_notify_vmd(vmd: VmdClient, listener: UnixListener, tx: Sender<Event>) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept()?;
@@ -1182,9 +1156,9 @@ fn serve_notify_vmd(vmd: VmdClient, listener: UnixListener, tx: Sender<Event>) -
 const ENV_AGENT_ASK_SOCK: &str = "DRV2_AGENT_ASK_SOCK";
 const ENV_FIDO_ASK_SOCK: &str = "DRV2_FIDO_ASK_SOCK";
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ShellArgs {
-    vmd_sock: Option<PathBuf>,
+    vmd_sock: PathBuf,
     agent_ask_sock: Option<PathBuf>,
     fido_ask_sock: Option<PathBuf>,
 }
@@ -1242,14 +1216,16 @@ where
     }
     let non_empty = |v: Option<OsString>| v.filter(|x| !x.is_empty()).map(PathBuf::from);
     Ok(ShellArgs {
-        vmd_sock: cli_vmd.or_else(|| non_empty(env_vmd)),
+        vmd_sock: cli_vmd
+            .or_else(|| non_empty(env_vmd))
+            .unwrap_or_else(|| PathBuf::from(vmd::DEFAULT_VMD_SOCK)),
         agent_ask_sock: cli_agent_ask.or_else(|| non_empty(env_agent_ask)),
         fido_ask_sock: cli_fido_ask.or_else(|| non_empty(env_fido_ask)),
     })
 }
 
 #[cfg(test)]
-fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<Option<PathBuf>, String>
+fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<PathBuf, String>
 where
     I: IntoIterator<Item = OsString>,
 {
@@ -1327,29 +1303,12 @@ fn run() -> Result<(), String> {
     let poke = fds.socket("poke", Kind::Stream).map_err(|e| e.to_string())?;
     let cast = fds.socket("cast", Kind::SeqPacket).map_err(|e| e.to_string())?;
 
-    let agent = if fds.has("agent") {
-        Some(fds.socket("agent", Kind::SeqPacket).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-    let fido = if fds.has("fido") {
-        Some(fds.socket("fido", Kind::SeqPacket).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-
     let mut ask_listeners: Vec<(Wire, UnixListener)> = Vec::new();
     if fds.has("agent-ask") {
         let l = fds.listener_any("agent-ask").map_err(|e| e.to_string())?;
         ask_listeners.push((Wire::Agent, l));
     } else if let Some(path) = &cli.agent_ask_sock {
         ask_listeners.push((Wire::Agent, bind_ask_listener(path)?));
-    } else if agent.is_none() && cli.vmd_sock.is_none() {
-        return Err(
-            fds.socket("agent", Kind::SeqPacket)
-                .unwrap_err()
-                .to_string(),
-        );
     }
 
     if fds.has("fido-ask") {
@@ -1357,28 +1316,10 @@ fn run() -> Result<(), String> {
         ask_listeners.push((Wire::Fido, l));
     } else if let Some(path) = &cli.fido_ask_sock {
         ask_listeners.push((Wire::Fido, bind_ask_listener(path)?));
-    } else if fido.is_none() && cli.vmd_sock.is_none() {
-        return Err(
-            fds.socket("fido", Kind::SeqPacket)
-                .unwrap_err()
-                .to_string(),
-        );
     }
 
     let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
-    let (launcher, notify_auth) = match cli.vmd_sock {
-        Some(sock) => (
-            Launcher::Vmd(sock.clone()),
-            NotifyAuth::Vmd(VmdClient::new(sock)),
-        ),
-        None => {
-            let appd = fds.socket("appd", Kind::Stream).map_err(|e| e.to_string())?;
-            let appd = PolicyClient::from_stream(UnixStream::from(appd))
-                .map_err(|e| format!("the launch channel: {e}"))?;
-            let door = Arc::new(Door::open().map_err(|e| format!("drv-appd: {e}"))?);
-            (Launcher::Appd(appd), NotifyAuth::Appd(door))
-        }
-    };
+    let vmd = VmdClient::new(cli.vmd_sock);
 
     let drv_ui::Session {
         globals,
@@ -1389,14 +1330,6 @@ fn run() -> Result<(), String> {
     let ui = drv_ui::ui!(&globals, &qh)?;
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell: {e}"))?;
     let cast_out = cast.try_clone().map_err(|e| format!("dup: {e}"))?;
-    let agent_out = agent
-        .as_ref()
-        .map(|s| s.try_clone().map_err(|e| format!("dup: {e}")))
-        .transpose()?;
-    let fido_out = fido
-        .as_ref()
-        .map(|s| s.try_clone().map_err(|e| format!("dup: {e}")))
-        .transpose()?;
     let mut app = App {
         lock: Lock {
             state: SessionLockState::new(&globals, &qh),
@@ -1413,14 +1346,12 @@ fn run() -> Result<(), String> {
         menu: Menu {
             layer: None,
             size: (0, 0),
-            launcher,
+            vmd: vmd.clone(),
             apps: Vec::new(),
             filter: String::new(),
             selected: 0,
         },
         cast: cast_out,
-        agent: agent_out,
-        fido: fido_out,
         ask_conns: HashMap::new(),
         queue: VecDeque::new(),
         dialog: None,
@@ -1455,29 +1386,20 @@ fn run() -> Result<(), String> {
             },
         )
         .map_err(|e| format!("event loop: {e}"))?;
-    let mut fixed_wires = vec![(Wire::Cast, cast)];
-    if let Some(agent) = agent {
-        fixed_wires.push((Wire::Agent, agent));
-    }
-    if let Some(fido) = fido {
-        fixed_wires.push((Wire::Fido, fido));
-    }
-    for (wire, sock) in fixed_wires {
-        let wire_qh = qh.clone();
-        event_loop
-            .handle()
-            .insert_source(
-                Generic::new(sock, Interest::READ, Mode::Level),
-                move |_, sock, app: &mut App| match seq::recv::<Request>(&*sock) {
-                    Ok((req, _)) => {
-                        app.on_ask(&wire_qh, AskPeer::Fixed(wire), req);
-                        Ok(PostAction::Continue)
-                    }
-                    Err(err) => Err(io::Error::other(format!("{}: {err}", wire.name()))),
-                },
-            )
-            .map_err(|e| format!("event loop: {e}"))?;
-    }
+    let cast_qh = qh.clone();
+    event_loop
+        .handle()
+        .insert_source(
+            Generic::new(cast, Interest::READ, Mode::Level),
+            move |_, sock, app: &mut App| match seq::recv::<Request>(&*sock) {
+                Ok((req, _)) => {
+                    app.on_ask(&cast_qh, AskPeer::Cast, req);
+                    Ok(PostAction::Continue)
+                }
+                Err(err) => Err(io::Error::other(format!("{}: {err}", Wire::Cast.name()))),
+            },
+        )
+        .map_err(|e| format!("event loop: {e}"))?;
     if !ask_listeners.is_empty() {
         let (ask_tx, ask_rx) = channel::channel::<AskEvent>();
         let ask_qh = qh.clone();
@@ -1514,19 +1436,14 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("timer: {e}"))?;
 
     std::thread::spawn(move || {
-        let err = match notify_auth {
-            NotifyAuth::Appd(door) => door.serve(listener, "drv-shell", move |sock, uid, policy| {
-                notify_conn(tx.clone(), sock, uid, policy.name.clone())
-            }),
-            NotifyAuth::Vmd(vmd) => serve_notify_vmd(vmd, listener, tx),
-        };
+        let err = serve_notify_vmd(vmd, listener, tx);
         drv_os::say!("drv-shell: the notification socket: {err:?}");
         process::exit(1);
     });
 
     drv_ui::warm_fonts();
     drv_ui::seal_with("drv-shell", |allow| {
-        // The apps' connections come in, and drv-appd is asked who they are.
+        // The apps' connections come in, and drv-vmd is asked who they are.
         allow.accept();
         allow.socket(rustix::net::AddressFamily::UNIX.as_raw() as _)?;
         allow.connect_unix().map(|_| ())
@@ -1552,12 +1469,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_vmd_sock_prefers_cli_over_env_and_defaults_none() {
+    fn parse_vmd_sock_prefers_cli_over_env_and_defaults() {
         let args = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(parse_vmd_sock(args(&["drv-shell"]), None).unwrap(), None);
+        assert_eq!(
+            parse_vmd_sock(args(&["drv-shell"]), None).unwrap(),
+            PathBuf::from(vmd::DEFAULT_VMD_SOCK)
+        );
         assert_eq!(
             parse_vmd_sock(args(&["drv-shell"]), Some(OsString::from(""))).unwrap(),
-            None
+            PathBuf::from(vmd::DEFAULT_VMD_SOCK)
         );
         assert_eq!(
             parse_vmd_sock(
@@ -1565,7 +1485,7 @@ mod tests {
                 Some(OsString::from("/run/drv2/vmd.sock"))
             )
             .unwrap(),
-            Some(PathBuf::from("/run/drv2/vmd.sock"))
+            PathBuf::from("/run/drv2/vmd.sock")
         );
         assert_eq!(
             parse_vmd_sock(
@@ -1573,11 +1493,11 @@ mod tests {
                 Some(OsString::from("/run/drv2/vmd.sock"))
             )
             .unwrap(),
-            Some(PathBuf::from("/tmp/custom.sock"))
+            PathBuf::from("/tmp/custom.sock")
         );
         assert_eq!(
             parse_vmd_sock(args(&["drv-shell", "--vmd-sock=/tmp/eq.sock"]), None).unwrap(),
-            Some(PathBuf::from("/tmp/eq.sock"))
+            PathBuf::from("/tmp/eq.sock")
         );
         assert!(parse_vmd_sock(args(&["drv-shell", "--vmd-sock"]), None).is_err());
         assert!(parse_vmd_sock(args(&["drv-shell", "--bogus"]), None).is_err());
@@ -1601,7 +1521,7 @@ mod tests {
         assert_eq!(
             parsed,
             ShellArgs {
-                vmd_sock: Some(PathBuf::from("/run/drv2/vmd.sock")),
+                vmd_sock: PathBuf::from("/run/drv2/vmd.sock"),
                 agent_ask_sock: Some(PathBuf::from("/run/drv/agent-ask.sock")),
                 fido_ask_sock: Some(PathBuf::from("/run/drv/fido-ask.sock")),
             }

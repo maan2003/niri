@@ -1542,19 +1542,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "drv-appd"
-version = "26.4.0"
-dependencies = [
- "clap",
- "drv-os",
- "drv-policy",
- "libc",
- "rustix 1.1.4",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "drv-auth"
 version = "26.4.0"
 dependencies = [
@@ -1623,33 +1610,9 @@ dependencies = [
  "drv-os",
  "drv-policy",
  "drv-ui",
- "fuser",
  "libc",
  "rustix 1.1.4",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "drv-forker"
-version = "26.4.0"
-dependencies = [
- "clap",
- "drv-os",
- "drv-policy",
- "libc",
- "rustix 1.1.4",
-]
-
-[[package]]
-name = "drv-init"
-version = "26.4.0"
-dependencies = [
- "drv-os",
- "libc",
- "rustix 1.1.4",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1714,7 +1677,6 @@ version = "26.4.0"
 dependencies = [
  "clap",
  "drv-os",
- "drv-policy",
  "libc",
  "rustix 1.1.4",
 ]
@@ -2006,26 +1968,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8878864ba14bb86e818a412bfd6f18f9eabd4ec0f008a28e8f7eb61db532fcf9"
 dependencies = [
  "futures-core",
-]
-
-[[package]]
-name = "fuser"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b82b6597d216503555ead6b358f341ef748869bf5c6fbae6a0cb9dd231baecfd"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "log",
- "memchr",
- "nix 0.31.3",
- "num_enum",
- "page_size",
- "parking_lot",
- "pkg-config",
- "ref-cast",
- "smallvec",
- "zerocopy",
 ]
 
 [[package]]
@@ -3860,7 +3802,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
- "memoffset",
 ]
 
 [[package]]
@@ -4144,16 +4085,6 @@ dependencies = [
  "primeorder",
  "serdect",
  "sha2",
-]
-
-[[package]]
-name = "page_size"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]
