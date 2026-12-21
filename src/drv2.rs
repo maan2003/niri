@@ -1,26 +1,30 @@
-//! `drv 2.0` per-VM Wayland listener registration and `drv-vmd` integration.
+//! `drv 2.0` capability-FD (`DRV_CTL_FD`) Wayland peer registration and optional headless admin
+//! socket support.
 //!
-//! Instead of accepting all apps on a shared `/run/drv/wayland` socket and asking `drv-appd`
-//! about `SO_PEERCRED` UIDs, `drv-vmd` creates one listening `AF_UNIX` socket per VM and passes
-//! the listening FD to `niri` over the admin socket (`DRV2_NIRI_ADMIN_SOCK` / `--drv2-admin-sock`)
-//! via `SCM_RIGHTS`. Every Wayland client accepted on that listener is immediately tagged with the
-//! unforgeable VM identity (`vm_id`, `app`, `globals`, `disposable`).
+//! Under Ring 0 `drv`, `niri` inherits a `SOCK_SEQPACKET` control FD (`DRV_CTL_FD`). Ring 0 `drv`
+//! sends `ControlMsg::Attach { peer, app, role: "wayland", caps }` accompanied by one `SCM_RIGHTS`
+//! `server_cap_fd`. Whenever a client connects via `drv_policy::cap::connect_cap`, `niri` accepts
+//! the connected stream via `drv_policy::cap::accept_cap` and inserts it directly into Smithay's
+//! `DisplayHandle` tagged with the unforgeable VM identity (`vm_id`, `app`, `globals`,
+//! `disposable`) — with zero filesystem sockets and zero `SO_PEERCRED` lookups.
 //!
-//! When `DRV2_VMD_SOCK` is set, `spawn "<app>"` keybinds send `{"op":"spawn","app":"<app>"}\n`
-//! over `AF_UNIX` to `drv-vmd` instead of calling `drv-appd`.
+//! `--drv2-admin-sock` (`DRV2_NIRI_ADMIN_SOCK`) remains available as an optional flag for headless
+//! test harnesses (`--headless`, `list_windows`, `screenshot`).
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use std::{env, fs};
 
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use drv_policy::cap::{self, ControlMsg, SockKind};
 use drv_policy::{AppPolicy, Global as PolicyGlobal};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -30,11 +34,103 @@ use serde::{Deserialize, Serialize};
 
 use crate::niri::State;
 
-/// Environment variable naming `niri`'s `drv 2.0` admin Unix socket path.
+/// Environment variable naming `niri`'s `SOCK_SEQPACKET` control FD from Ring 0 `drv`.
+pub const ENV_CTL_FD: &str = "DRV_CTL_FD";
+
+/// Environment variable naming `niri`'s capability FD for launcher `spawn` requests.
+pub const ENV_CAP_LAUNCHER_FD: &str = "DRV_CAP_LAUNCHER_FD";
+
+/// Environment variable naming `niri`'s optional `drv 2.0` admin Unix socket path (headless tests).
 pub const ENV_ADMIN_SOCK: &str = "DRV2_NIRI_ADMIN_SOCK";
 
-/// Environment variable naming `drv-vmd`'s Unix socket path for `spawn "<app>"` requests.
+/// Environment variable naming `drv-vmd`'s Unix socket path for `spawn "<app>"` fallback requests.
 pub const ENV_VMD_SOCK: &str = "DRV2_VMD_SOCK";
+
+/// Set `O_NONBLOCK` on a file descriptor for non-blocking Calloop polling.
+pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Register Ring 0 `drv`'s `DRV_CTL_FD` (`SOCK_SEQPACKET`) on `niri`'s Calloop event loop.
+///
+/// Receives `ControlMsg::Attach` (with 1 `SCM_RIGHTS` `server_cap_fd` when `role == "wayland"`)
+/// and `ControlMsg::Detach`.
+pub fn serve_drv_ctl(
+    event_loop: &LoopHandle<'static, State>,
+    ctl_fd: OwnedFd,
+) -> anyhow::Result<RegistrationToken> {
+    set_nonblocking(ctl_fd.as_raw_fd())?;
+    let source = Generic::new(ctl_fd, Interest::READ, Mode::Level);
+    let token = event_loop.insert_source(source, |_, ctl_fd, state| {
+        loop {
+            match cap::recv_control(ctl_fd.as_raw_fd()) {
+                Ok(Some((
+                    ControlMsg::Attach {
+                        peer,
+                        app,
+                        role,
+                        caps,
+                    },
+                    mut fds,
+                ))) => {
+                    if role != "wayland" {
+                        debug!(
+                            "drv2 ctl: ignoring attach for peer={peer:?} app={app:?} role={role:?}"
+                        );
+                        continue;
+                    }
+                    if peer.is_empty() || app.is_empty() {
+                        warn!("drv2 ctl: ignoring attach with empty peer or app");
+                        continue;
+                    }
+                    if fds.len() != 1 {
+                        warn!(
+                            "drv2 ctl: attach for peer={peer:?} expected 1 SCM_RIGHTS fd, got {}",
+                            fds.len()
+                        );
+                        continue;
+                    }
+                    let server_cap_fd = fds.remove(0);
+                    let identity = VmIdentity {
+                        vm_id: peer,
+                        app,
+                        globals: caps.globals,
+                        disposable: caps.disposable,
+                    };
+                    if let Err(err) = state.niri.register_vm_cap(identity, server_cap_fd) {
+                        warn!("drv2 ctl: failed to register capability peer: {err}");
+                    }
+                }
+                Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
+                    if role.as_deref().is_none_or(|r| r == "wayland") && !peer.is_empty() {
+                        state.niri.unregister_vm(&peer);
+                    }
+                }
+                Ok(None) => {
+                    info!("drv2 ctl: DRV_CTL_FD closed (EOF)");
+                    state.niri.drv_ctl_token = None;
+                    return Ok(PostAction::Remove);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    warn!("drv2 ctl: recv_control error: {err}");
+                    state.niri.drv_ctl_token = None;
+                    return Ok(PostAction::Remove);
+                }
+            }
+        }
+        Ok(PostAction::Continue)
+    })?;
+    Ok(token)
+}
 
 /// Maximum length of a single newline-terminated admin request line.
 const MAX_ADMIN_LINE_BYTES: usize = 64 * 1024;
@@ -559,9 +655,7 @@ pub fn send_admin_request(
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
 
-/// Synchronously send `{"op":"spawn","app":"<app>"}\n` over `AF_UNIX` to `DRV2_VMD_SOCK`.
-pub fn send_spawn_request(sock_path: &Path, app: &str) -> io::Result<()> {
-    let mut stream = UnixStream::connect(sock_path)?;
+fn send_spawn_request_stream(mut stream: UnixStream, app: &str) -> io::Result<()> {
     let timeout = Some(Duration::from_secs(5));
     let _ = stream.set_write_timeout(timeout);
     let _ = stream.set_read_timeout(timeout);
@@ -574,7 +668,7 @@ pub fn send_spawn_request(sock_path: &Path, app: &str) -> io::Result<()> {
     stream.write_all(&payload)?;
     stream.flush()?;
 
-    // Read optional reply line from drv-vmd so errors are surfaced cleanly in logs.
+    // Read optional reply line from the launcher so errors are surfaced cleanly in logs.
     let mut reader = BufReader::new(stream);
     let mut reply = String::new();
     match reader.read_line(&mut reply) {
@@ -584,7 +678,7 @@ pub fn send_spawn_request(sock_path: &Path, app: &str) -> io::Result<()> {
                 if !resp.ok {
                     return Err(io::Error::other(
                         resp.error
-                            .unwrap_or_else(|| "drv-vmd spawn failed".to_owned()),
+                            .unwrap_or_else(|| "drv launcher spawn failed".to_owned()),
                     ));
                 }
             }
@@ -599,6 +693,31 @@ pub fn send_spawn_request(sock_path: &Path, app: &str) -> io::Result<()> {
             Ok(())
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Synchronously send `{"op":"spawn","app":"<app>"}\n` over `DRV_CAP_LAUNCHER_FD` via 0-RTT
+/// `connect_cap`.
+pub fn send_spawn_request_cap(cap_fd: RawFd, app: &str) -> io::Result<()> {
+    let fd = cap::connect_cap(cap_fd, SockKind::Stream)?;
+    send_spawn_request_stream(UnixStream::from(fd), app)
+}
+
+/// Synchronously send `{"op":"spawn","app":"<app>"}\n` over `AF_UNIX` to `DRV2_VMD_SOCK`.
+pub fn send_spawn_request(sock_path: &Path, app: &str) -> io::Result<()> {
+    let stream = UnixStream::connect(sock_path)?;
+    send_spawn_request_stream(stream, app)
+}
+
+/// Dispatch `spawn "<app>"` over `DRV_CAP_LAUNCHER_FD` on a background thread.
+pub fn spawn_app_cap(cap_fd: Arc<OwnedFd>, app: String) {
+    let builder = std::thread::Builder::new().name("drv2-cap-spawn".to_owned());
+    let spawn_res = builder.spawn(move || match send_spawn_request_cap(cap_fd.as_raw_fd(), &app) {
+        Ok(()) => info!("drv2: requested spawn of {app:?} via DRV_CAP_LAUNCHER_FD"),
+        Err(err) => warn!("drv2: error spawning {app:?} via DRV_CAP_LAUNCHER_FD: {err}"),
+    });
+    if let Err(err) = spawn_res {
+        warn!("drv2: failed to spawn worker thread for capability spawn request: {err}");
     }
 }
 

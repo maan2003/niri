@@ -387,3 +387,166 @@ fn persistent_admin_connection_replaces_and_unregisters_vm() {
     assert_listener_closed(&sock1);
     assert_listener_closed(&sock2);
 }
+
+#[test]
+fn drv_ctl_attach_connect_cap_and_detach_with_zero_sockets() {
+    use std::os::fd::AsRawFd as _;
+    use drv_policy::cap::{self, ControlMsg, PeerCaps, SockKind};
+
+    let (drv_ctl, niri_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    let mut f = Fixture::without_policy(Config::default());
+    f.niri().start_drv_ctl(niri_ctl).unwrap();
+
+    // Attach two capability peers: "browser-1" (no optional globals) and "shell-disp"
+    // (layer-shell + disposable = true). Zero filesystem sockets anywhere!
+    let (browser_srv_cap, browser_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Attach {
+            peer: "browser-1".to_owned(),
+            app: "browser".to_owned(),
+            role: "wayland".to_owned(),
+            caps: PeerCaps::default(),
+        },
+        &[browser_srv_cap.as_raw_fd()],
+    )
+    .unwrap();
+    drop(browser_srv_cap);
+
+    let (shell_srv_cap, shell_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Attach {
+            peer: "shell-disp".to_owned(),
+            app: "shell".to_owned(),
+            role: "wayland".to_owned(),
+            caps: PeerCaps {
+                globals: vec!["layer-shell".to_owned()],
+                disposable: true,
+                ..Default::default()
+            },
+        },
+        &[shell_srv_cap.as_raw_fd()],
+    )
+    .unwrap();
+    drop(shell_srv_cap);
+
+    // Non-wayland roles are cleanly ignored.
+    let (other_srv_cap, _other_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Attach {
+            peer: "ignored".to_owned(),
+            app: "ignored".to_owned(),
+            role: "files".to_owned(),
+            caps: PeerCaps::default(),
+        },
+        &[other_srv_cap.as_raw_fd()],
+    )
+    .unwrap();
+    drop(other_srv_cap);
+
+    f.dispatch();
+    assert_eq!(f.niri().drv2_vm_listeners.len(), 2);
+
+    // 0-RTT connect via capability FD!
+    let browser_stream = UnixStream::from(
+        cap::connect_cap(browser_cli_cap.as_raw_fd(), SockKind::Stream).unwrap(),
+    );
+    let browser_id = f.attach_client_stream(browser_stream);
+    let browser_globals: Vec<String> = f
+        .client(browser_id)
+        .state
+        .globals
+        .iter()
+        .map(|g| g.interface.clone())
+        .collect();
+    assert!(browser_globals.iter().any(|g| g == "wl_compositor"));
+    assert!(!browser_globals.iter().any(|g| g == "zwlr_layer_shell_v1"));
+
+    let shell_stream = UnixStream::from(
+        cap::connect_cap(shell_cli_cap.as_raw_fd(), SockKind::Stream).unwrap(),
+    );
+    let shell_id = f.attach_client_stream(shell_stream);
+    let shell_globals: Vec<String> = f
+        .client(shell_id)
+        .state
+        .globals
+        .iter()
+        .map(|g| g.interface.clone())
+        .collect();
+    assert!(shell_globals.iter().any(|g| g == "zwlr_layer_shell_v1"));
+    assert!(!shell_globals.iter().any(|g| g == "zwlr_screencopy_manager_v1"));
+
+    // Verify ClientState carries unforgeable VM identity from ControlMsg::Attach.
+    let window = f.client(shell_id).create_window();
+    window.commit();
+    f.roundtrip(shell_id);
+    {
+        use smithay::reexports::wayland_server::Resource as _;
+
+        let server_surface = f
+            .niri()
+            .unmapped_windows
+            .keys()
+            .next()
+            .expect("capability VM client window should appear in unmapped_windows");
+        let client = server_surface.client().unwrap();
+        let cs = client.get_data::<ClientState>().unwrap();
+        assert_eq!(cs.policy.name, "shell");
+        let vm = cs.vm.as_ref().unwrap();
+        assert_eq!(vm.vm_id, "shell-disp");
+        assert_eq!(vm.app, "shell");
+        assert!(vm.disposable);
+        assert_eq!(vm.globals, vec!["layer-shell".to_owned()]);
+    }
+
+    // Peer client cap EOF removes browser-1 cleanly.
+    drop(browser_cli_cap);
+    f.dispatch();
+    assert!(!f.niri().drv2_vm_listeners.contains_key("browser-1"));
+    assert!(f.niri().drv2_vm_listeners.contains_key("shell-disp"));
+
+    // Explicit ControlMsg::Detach removes shell-disp cleanly.
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Detach {
+            peer: "shell-disp".to_owned(),
+            role: Some("wayland".to_owned()),
+        },
+        &[],
+    )
+    .unwrap();
+    f.dispatch();
+    assert!(f.niri().drv2_vm_listeners.is_empty());
+
+    // Closing DRV_CTL_FD removes the control source cleanly.
+    drop(drv_ctl);
+    f.dispatch();
+    assert!(f.niri().drv_ctl_token.is_none());
+}
+
+#[test]
+fn spawn_routes_over_drv_cap_launcher_fd_when_set() {
+    use std::os::fd::AsRawFd as _;
+    use drv_policy::cap::{self, SockKind};
+
+    let (srv_cap, cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let stream_fd = cap::accept_cap(srv_cap.as_raw_fd()).unwrap().unwrap();
+        let mut stream = UnixStream::from(stream_fd);
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        stream.write_all(b"{\"ok\":true}\n").unwrap();
+        tx.send(line).unwrap();
+    });
+
+    let mut f = Fixture::without_policy(Config::default());
+    f.niri().drv_launcher_cap = Some(std::sync::Arc::new(cli_cap));
+    f.niri().launch(vec!["browser".to_owned()]);
+
+    let received = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(received, "{\"op\":\"spawn\",\"app\":\"browser\"}\n");
+}

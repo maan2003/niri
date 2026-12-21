@@ -1,14 +1,14 @@
-//! Per-app policy and shared wire helpers for drv 2.0.
+//! Per-app policy and pure capability-FD IPC helpers for drv 2.0.
 //!
 //! Each app VM carries an unforgeable [`AppPolicy`] (name, optional Wayland globals,
-//! GPU access, SSH agent grant, and allowed FIDO origins). Services resolve app peer
-//! UIDs via `drv-vmd` ([`door::Door`]) or via the `drv-vmd` vault peer header
-//! ([`door::read_vault_peer`]), and exchange typed messages over `SOCK_STREAM` or
-//! `SOCK_SEQPACKET` using [`seq`].
+//! GPU access, SSH agent grant, and allowed FIDO origins). Services authenticate peers
+//! purely by which capability FD (`SCM_RIGHTS` via [`cap`]) each connection arrived on,
+//! and exchange typed messages over `SOCK_SEQPACKET` (or `SOCK_STREAM` fallback) using
+//! [`seq`].
 
 use serde::{Deserialize, Serialize};
 
-pub mod door;
+pub mod cap;
 pub mod seq;
 
 /// `s` cut to `max` bytes on a character boundary: text from an app, before anyone shows it.
@@ -134,13 +134,6 @@ impl AppPolicy {
     }
 }
 
-/// Environment names the pieces agree on.
-pub mod env {
-    /// Path of `drv-vmd`'s control socket.
-    pub const VMD_SOCK: &str = "DRV2_VMD_SOCK";
-    /// Default path of `drv-vmd`'s control socket.
-    pub const DEFAULT_VMD_SOCK: &str = "/run/drv2/vmd.sock";
-}
 
 #[cfg(test)]
 mod tests {

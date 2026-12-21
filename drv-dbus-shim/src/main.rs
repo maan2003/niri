@@ -9,7 +9,9 @@
 //! could anyway. D-Bus ends here.
 
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,9 +23,10 @@ use drv_cast::wire::{Cursor, FromCast, Source, ToCast};
 use drv_dbus_shim::{sender_component, NOTIFICATIONS_NAME, NOTIFICATIONS_PATH, PORTAL_NAME, PORTAL_PATH};
 use drv_fido::wire::{Reply as FidoReply, Request as FidoRequest};
 use drv_files::wire::{FromFiles, Kind as Chooser, ToFiles};
+use drv_policy::cap::{self, SockKind};
 use drv_policy::seq;
 use drv_shell::notify::{FromShell, ToShell};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::message::{Header, Message, Type as MessageType};
@@ -93,7 +96,21 @@ fn main() {
     }
 }
 
+const ENV_CAP_FILES_FD: &str = "DRV_CAP_FILES_FD";
+const ENV_CAP_CAST_FD: &str = "DRV_CAP_CAST_FD";
+const ENV_CAP_NOTIFY_FD: &str = "DRV_CAP_NOTIFY_FD";
+const ENV_CAP_FIDO_FD: &str = "DRV_CAP_FIDO_FD";
+const ENV_CAP_OPEN_URI_FD: &str = "DRV_CAP_OPEN_URI_FD";
+
 fn run(args: Args) -> anyhow::Result<()> {
+    let endpoints = Endpoints {
+        files: Endpoint::from_env_or_path(ENV_CAP_FILES_FD, "drv-files", SockKind::Seqpacket, args.files)?,
+        cast: Endpoint::from_env_or_path(ENV_CAP_CAST_FD, "drv-cast", SockKind::Seqpacket, args.cast)?,
+        notify: Endpoint::from_env_or_path(ENV_CAP_NOTIFY_FD, "drv-shell", SockKind::Seqpacket, args.notify)?,
+        fido: Endpoint::from_env_or_path(ENV_CAP_FIDO_FD, "drv-fido", SockKind::Seqpacket, args.fido)?,
+        open_uri: Endpoint::from_env_or_path(ENV_CAP_OPEN_URI_FD, "open_uri", SockKind::Stream, args.vmd_sock)?,
+    };
+
     let bus_iter = zbus::blocking::connection::Builder::session()?
         .build_message_iterator()
         .context("the app's private bus")?;
@@ -104,13 +121,7 @@ fn run(args: Args) -> anyhow::Result<()> {
 
     let shim = Arc::new(Shim {
         bus,
-        paths: Paths {
-            files: args.files,
-            cast: args.cast,
-            notify: args.notify,
-            vmd_sock: args.vmd_sock,
-            fido: args.fido,
-        },
+        endpoints,
         edits: args.edits,
         files: OnceLock::new(),
         cast: OnceLock::new(),
@@ -137,7 +148,52 @@ fn run(args: Args) -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-fn connect(path: &Path) -> anyhow::Result<OwnedFd> {
+/// Service endpoint: prefers an inherited capability FD (`DRV_CAP_*_FD` via 0-RTT `connect_cap`),
+/// falling back to a CLI Unix socket path only when the corresponding env var is unset.
+enum Endpoint {
+    Cap {
+        label: &'static str,
+        fd: OwnedFd,
+        kind: SockKind,
+    },
+    Path(PathBuf),
+}
+
+impl Endpoint {
+    fn from_env_or_path(
+        env_var: &'static str,
+        label: &'static str,
+        kind: SockKind,
+        fallback: PathBuf,
+    ) -> anyhow::Result<Self> {
+        let cap = cap::inherited_fd(env_var).with_context(|| env_var.to_owned())?;
+        if let Some(fd) = cap {
+            // FD_CLOEXEC is set by inherited_fd; also clear the env var so the child app doesn't
+            // see stale FD numbers.
+            std::env::remove_var(env_var);
+            return Ok(Self::Cap { label, fd, kind });
+        }
+        Ok(Self::Path(fallback))
+    }
+
+    fn connect(&self) -> anyhow::Result<OwnedFd> {
+        match self {
+            Self::Cap { label, fd, kind } => {
+                cap::connect_cap(fd.as_raw_fd(), *kind).with_context(|| format!("connect_cap({label})"))
+            }
+            Self::Path(path) => connect_path(path),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Cap { label, .. } => (*label).to_owned(),
+            Self::Path(path) => path.display().to_string(),
+        }
+    }
+}
+
+fn connect_path(path: &Path) -> anyhow::Result<OwnedFd> {
     use rustix::io::Errno;
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let addr = SocketAddrUnix::new(path)?;
@@ -150,6 +206,42 @@ fn connect(path: &Path) -> anyhow::Result<OwnedFd> {
     let sock = rustix::net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
     rustix::net::connect(&sock, &addr).with_context(|| path.display().to_string())?;
     Ok(sock)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum OpenUriRequest<'a> {
+    OpenUri { uri: &'a str },
+}
+
+#[derive(Deserialize)]
+struct OpenUriResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Sends `{"op":"open_uri","uri":"..."}\n` over `endpoint` (`DRV_CAP_OPEN_URI_FD` via 0-RTT
+/// `connect_cap(Stream)` or `--vmd-sock` fallback) and reads the 1-line JSON reply.
+fn open_uri_via_endpoint(endpoint: &Endpoint, uri: &str) -> anyhow::Result<()> {
+    let fd = endpoint.connect()?;
+    let mut writer = File::from(fd.try_clone().context("dup open_uri stream")?);
+    let mut payload = serde_json::to_vec(&OpenUriRequest::OpenUri { uri })?;
+    payload.push(b'\n');
+    writer.write_all(&payload)?;
+    writer.flush()?;
+
+    let mut reader = BufReader::new(File::from(fd));
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        bail!("open_uri peer closed connection before replying");
+    }
+    let resp: OpenUriResponse = serde_json::from_str(&line).context("invalid open_uri reply")?;
+    if !resp.ok {
+        bail!("{}", resp.error.unwrap_or_else(|| "open_uri failed".to_owned()));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- a service's line
@@ -209,19 +301,19 @@ struct Link<From: Answer> {
 
 impl<From: Answer> Link<From> {
     fn open<To: Serialize>(
-        path: &Path,
+        endpoint: &Endpoint,
         hello: To,
         on_event: impl Fn(From) + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
-        let sock = connect(path)?;
+        let sock = endpoint.connect()?;
+        let who = endpoint.label();
         seq::send(&sock, &hello, &[]).context("hello")?;
         let (answer, _) = seq::recv::<From>(&sock).context("hello back")?;
         if !answer.is_hello(From::VERSION) {
-            bail!("{} answered {answer:?}, not version {}", path.display(), From::VERSION);
+            bail!("{who} answered {answer:?}, not version {}", From::VERSION);
         }
         let link = Arc::new(Self { sock, sending: Mutex::new(()), waiting: Mutex::new(HashMap::new()) });
         let reader = link.clone();
-        let who = path.display().to_string();
         std::thread::spawn(move || {
             loop {
                 match seq::recv::<From>(&reader.sock) {
@@ -302,17 +394,17 @@ struct State {
     sessions: HashMap<String, Session>,
 }
 
-struct Paths {
-    files: PathBuf,
-    cast: PathBuf,
-    notify: PathBuf,
-    vmd_sock: PathBuf,
-    fido: PathBuf,
+struct Endpoints {
+    files: Endpoint,
+    cast: Endpoint,
+    notify: Endpoint,
+    fido: Endpoint,
+    open_uri: Endpoint,
 }
 
 struct Shim {
     bus: Connection,
-    paths: Paths,
+    endpoints: Endpoints,
     edits: bool,
     files: OnceLock<Arc<Link<FromFiles>>>,
     cast: OnceLock<Arc<Link<FromCast>>>,
@@ -379,7 +471,7 @@ impl Shim {
             return Ok(l.clone());
         }
         let hello = ToFiles::Hello { version: drv_files::wire::VERSION };
-        let link = Link::open(&self.paths.files, hello, |_| {}).context("drv-files")?;
+        let link = Link::open(&self.endpoints.files, hello, |_| {}).context("drv-files")?;
         Ok(self.files.get_or_init(|| link).clone())
     }
 
@@ -391,7 +483,7 @@ impl Shim {
         }
         let hello = ToCast::Hello { version: drv_cast::wire::VERSION };
         let shim = self.clone();
-        let link = Link::open(&self.paths.cast, hello, move |ev| {
+        let link = Link::open(&self.endpoints.cast, hello, move |ev| {
             if let FromCast::CastClosed { session } = ev {
                 shim.session_closed(session);
             }
@@ -406,7 +498,7 @@ impl Shim {
             return Ok(l.clone());
         }
         let hello = ToShell::Hello { version: drv_shell::notify::VERSION };
-        let link = Link::open(&self.paths.notify, hello, |_| {}).context("drv-shell")?;
+        let link = Link::open(&self.endpoints.notify, hello, |_| {}).context("drv-shell")?;
         Ok(self.notify.get_or_init(|| link).clone())
     }
 
@@ -887,7 +979,7 @@ impl Shim {
             }
             other => bail!("no {other} on {CREDENTIALS}"),
         };
-        let door = connect(&self.paths.fido)?;
+        let door = self.endpoints.fido.connect()?;
         let handle = handle_for(msg, &caller, &options, "handle_token");
         self.state.lock().unwrap().handles.insert(handle.clone(), (Where::Fido(door.try_clone()?), 0));
         let json_key = match member {
@@ -943,13 +1035,13 @@ impl Shim {
         self.bus.send(&Message::method_return(hdr)?.build(&ObjectPath::try_from(handle.as_str())?)?)?;
         let shim = self.clone();
         std::thread::spawn(move || {
-            let code = match drv_policy::door::vmd_open_uri(&shim.paths.vmd_sock, &uri) {
+            let code = match open_uri_via_endpoint(&shim.endpoints.open_uri, &uri) {
                 Ok(()) => {
-                    drv_os::say!("drv-dbus-shim: {uri:?} opened via drv-vmd");
+                    drv_os::say!("drv-dbus-shim: {uri:?} opened via {}", shim.endpoints.open_uri.label());
                     0
                 }
                 Err(err) => {
-                    drv_os::say!("drv-dbus-shim: OpenURI via drv-vmd: {err}");
+                    drv_os::say!("drv-dbus-shim: OpenURI via {}: {err:#}", shim.endpoints.open_uri.label());
                     2
                 }
             };
@@ -1020,4 +1112,105 @@ fn public_key_of(options: &HashMap<String, OwnedValue>) -> anyhow::Result<String
 /// There is no other portal behind the shim.
 fn unknown(hdr: &Header<'_>, interface: &str, member: &str) -> anyhow::Result<Ours> {
     error(hdr, UNKNOWN_METHOD, format!("the shim does not carry {interface}.{member}")).map(Ours::Reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_endpoint_seqpacket_link_and_open_uri_stream_roundtrip() {
+        // 1. Seqpacket capability endpoint (e.g. DRV_CAP_FILES_FD).
+        let (srv_cap, cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let server = std::thread::spawn(move || {
+            let sock = cap::accept_cap(srv_cap.as_raw_fd()).unwrap().unwrap();
+            let (hello, _) = seq::recv::<ToFiles>(&sock).unwrap();
+            assert!(matches!(hello, ToFiles::Hello { version } if version == drv_files::wire::VERSION));
+            seq::send(&sock, &FromFiles::Hello { version: drv_files::wire::VERSION }, &[]).unwrap();
+            let (choose, _) = seq::recv::<ToFiles>(&sock).unwrap();
+            match choose {
+                ToFiles::Choose { req, .. } => {
+                    seq::send(
+                        &sock,
+                        &FromFiles::Chosen {
+                            req,
+                            paths: vec!["/run/drv/doc/1/a.txt".to_owned()],
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                }
+                other => panic!("unexpected files request: {other:?}"),
+            }
+            sock
+        });
+
+        let endpoint = Endpoint::Cap {
+            label: "drv-files",
+            fd: cli_cap,
+            kind: SockKind::Seqpacket,
+        };
+        let link = Link::<FromFiles>::open(
+            &endpoint,
+            ToFiles::Hello {
+                version: drv_files::wire::VERSION,
+            },
+            |_| {},
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        link.ask(
+            42,
+            &ToFiles::Choose {
+                req: 42,
+                kind: Chooser::Open,
+            },
+            move |resp, _| {
+                let _ = tx.send(resp);
+            },
+        )
+        .unwrap();
+        match rx.recv().unwrap() {
+            FromFiles::Chosen { req, paths } => {
+                assert_eq!(req, 42);
+                assert_eq!(paths, vec!["/run/drv/doc/1/a.txt".to_owned()]);
+            }
+            other => panic!("unexpected files reply: {other:?}"),
+        }
+        drop(server.join().unwrap());
+
+        // 2. Stream capability endpoint (DRV_CAP_OPEN_URI_FD).
+        let (uri_srv_cap, uri_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let uri_server = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for reply in [
+                "{\"ok\":true,\"vm_id\":\"browser-1\",\"pid\":7}\n",
+                "{\"ok\":false,\"error\":\"no handler\"}\n",
+            ] {
+                let fd = cap::accept_cap(uri_srv_cap.as_raw_fd()).unwrap().unwrap();
+                let mut reader = BufReader::new(File::from(fd.try_clone().unwrap()));
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                reqs.push(line);
+                let mut writer = File::from(fd);
+                writer.write_all(reply.as_bytes()).unwrap();
+            }
+            reqs
+        });
+        let uri_ep = Endpoint::Cap {
+            label: "open_uri",
+            fd: uri_cli_cap,
+            kind: SockKind::Stream,
+        };
+        open_uri_via_endpoint(&uri_ep, "https://example.com").unwrap();
+        let err = open_uri_via_endpoint(&uri_ep, "bad://uri").unwrap_err();
+        assert!(err.to_string().contains("no handler"));
+        assert_eq!(
+            uri_server.join().unwrap(),
+            vec![
+                "{\"op\":\"open_uri\",\"uri\":\"https://example.com\"}\n".to_owned(),
+                "{\"op\":\"open_uri\",\"uri\":\"bad://uri\"}\n".to_owned(),
+            ]
+        );
+    }
 }

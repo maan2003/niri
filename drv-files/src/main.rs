@@ -1,27 +1,27 @@
-//! The person's files, a supervisor service. Apps connect to fd `listener`
-//! (`drv_files::wire`), each keyed on its uid and `drv-vmd`'s word for it, and ask for a
-//! file; we ask the person on a layer-shell surface (fd `wayland`), one dialog at a time,
-//! showing the tree we own (`--files`). The pick is staged via zero-FUSE reflink / hardlink
-//! grants under `<files>/.docs/<app>/<id>/<name>` (mounted into the app's VM as `--docs`
-//! via `virtiofsd`) and answered as `<docs>/<id>/<name>`. Sealed with seccomp once the fonts
-//! are warm.
+//! The person's files, a Ring 0 `drv` capability service. Ring 0 `drv` attaches each app peer
+//! over `DRV_CTL_FD` (`ControlMsg::Attach { peer, app, role: "files", caps }` + 1 `SCM_RIGHTS`
+//! `server_cap_fd`); each stream accepted via `drv_policy::cap::accept_cap` is already
+//! authenticated as `(app, peer, uid)` with zero filesystem sockets and zero `SO_PEERCRED`.
+//! We ask the person on a layer-shell surface, one dialog at a time, showing the tree we own
+//! (`--files`). The pick is staged via zero-FUSE reflink / hardlink grants under
+//! `<files>/.docs/<app>/<id>/<name>` (mounted into the app's VM as `--docs` via `virtiofsd`)
+//! and answered as `<docs>/<id>/<name>`. Sealed with seccomp once the fonts are warm.
 
 mod reflink;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use clap::Parser;
 use drv_files::wire::{self, FromFiles, Kind as Ask, ToFiles};
 use drv_os::fds::Kind;
-use drv_policy::door::Door;
+use drv_policy::cap::{self, ControlMsg, SockKind};
 use drv_policy::seq;
 use drv_ui::sctk::reexports::calloop::channel::{self, Sender};
 use drv_ui::sctk::seat::keyboard::{KeyEvent, Keysym};
@@ -42,12 +42,9 @@ struct Args {
     /// The person's files: the tree the chooser shows. Ours alone.
     #[arg(long)]
     files: PathBuf,
-    /// Where apps see the documents mount (`drv-vmd` mounts `<files>/.docs/<app>` there).
+    /// Where apps see the documents mount (`drv` mounts `<files>/.docs/<app>` there).
     #[arg(long, default_value = "/run/drv/doc")]
     docs: PathBuf,
-    /// Path to `drv-vmd`'s Unix socket (or set `DRV2_VMD_SOCK`).
-    #[arg(long)]
-    vmd_sock: Option<PathBuf>,
 }
 
 const WIDTH: u32 = 640;
@@ -56,8 +53,10 @@ const ROW: f64 = 28.;
 const PAD: f64 = 16.;
 const MAX_TYPED: usize = 200;
 
-/// From the threads that read the apps' connections.
+/// From the control and per-connection threads.
 enum Event {
+    PeerAttached { peer: String, app: String },
+    PeerDetached { peer: String, app: String },
     New { conn: u64, out: OwnedFd, app: String, uid: u32 },
     Choose { conn: u64, req: u64, kind: Ask },
     Cancel { conn: u64, req: u64 },
@@ -132,6 +131,9 @@ struct App {
     layer_shell: LayerShell,
     files: PathBuf,
     grants: ReflinkGrants,
+    /// Active attached peers (`peer -> app`) so staged grants are revoked when an app's last
+    /// peer detaches or hits EOF.
+    peers: HashMap<String, String>,
     conns: HashMap<u64, Conn>,
     queue: VecDeque<Pending>,
     dialog: Option<Dialog>,
@@ -140,6 +142,17 @@ struct App {
 impl App {
     fn on_event(&mut self, qh: &QueueHandle<Self>, ev: Event) {
         match ev {
+            Event::PeerAttached { peer, app } => {
+                self.peers.insert(peer, app);
+            }
+            Event::PeerDetached { peer, app } => {
+                self.peers.remove(&peer);
+                if !self.peers.values().any(|a| a == &app) {
+                    if let Err(err) = self.grants.revoke_app(&app) {
+                        drv_os::say!("drv-files: revoke grants for {app}: {err}");
+                    }
+                }
+            }
             Event::New { conn, out, app, uid } => {
                 self.conns.insert(conn, Conn { out, app, uid });
             }
@@ -520,21 +533,110 @@ fn conn(tx: Sender<Event>, sock: OwnedFd, uid: u32, app: String) {
     let _ = tx.send(Event::Gone { conn });
 }
 
+/// Control loop on `DRV_CTL_FD`: handles `ControlMsg::Attach` (role `"files"`) and
+/// `ControlMsg::Detach`, spawning one capability acceptor thread per attached peer.
+fn serve_ctl(ctl_fd: OwnedFd, tx: Sender<Event>) {
+    let mut peers: HashMap<String, OwnedFd> = HashMap::new();
+    loop {
+        match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
+                if role != "files" {
+                    drv_os::say!("drv-files: ignoring attach for peer={peer:?} role={role:?}");
+                    continue;
+                }
+                if peer.is_empty() || app.is_empty() {
+                    drv_os::say!("drv-files: ignoring attach with empty peer or app");
+                    continue;
+                }
+                if fds.len() != 1 {
+                    drv_os::say!(
+                        "drv-files: attach for peer={peer:?} expected 1 fd, got {}",
+                        fds.len()
+                    );
+                    continue;
+                }
+                let server_cap_fd = fds.remove(0);
+                let uid = caps.uid.unwrap_or(0);
+                if let Some(old) = peers.remove(&peer) {
+                    let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                }
+                if let Ok(dup) = server_cap_fd.try_clone() {
+                    peers.insert(peer.clone(), dup);
+                }
+                let _ = tx.send(Event::PeerAttached {
+                    peer: peer.clone(),
+                    app: app.clone(),
+                });
+                let tx_accept = tx.clone();
+                thread::spawn(move || {
+                    loop {
+                        match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                            Ok(Some(sock)) => {
+                                let tx = tx_accept.clone();
+                                let app = app.clone();
+                                thread::spawn(move || conn(tx, sock, uid, app));
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                drv_os::say!("drv-files: accept_cap for {peer} ({app}): {err}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx_accept.send(Event::PeerDetached { peer, app });
+                });
+            }
+            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
+                if role.as_deref().is_none_or(|r| r == "files") {
+                    if let Some(fd) = peers.remove(&peer) {
+                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drv_os::say!("drv-files: DRV_CTL_FD: {err}");
+                break;
+            }
+        }
+    }
+    for (_, fd) in peers {
+        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+    }
+}
+
+fn take_wayland_fd(fds: &mut drv_os::fds::Fds) -> Result<OwnedFd, String> {
+    if fds.has("wayland") {
+        return fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string());
+    }
+    if let Some(wl_cap) = cap::inherited_fd("DRV_CAP_WAYLAND_FD").map_err(|e| e.to_string())? {
+        return cap::connect_cap(wl_cap.as_raw_fd(), SockKind::Stream)
+            .map_err(|e| format!("DRV_CAP_WAYLAND_FD: {e}"));
+    }
+    if let Some(wl) = cap::inherited_fd("WAYLAND_SOCKET").map_err(|e| e.to_string())? {
+        return Ok(wl);
+    }
+    Err("no Wayland socket (expected LISTEN_FDS 'wayland', DRV_CAP_WAYLAND_FD, or WAYLAND_SOCKET)".to_owned())
+}
+
+fn take_ctl_fd(fds: &mut drv_os::fds::Fds) -> Result<OwnedFd, String> {
+    if let Some(ctl) = cap::inherited_fd("DRV_CTL_FD").map_err(|e| e.to_string())? {
+        return Ok(ctl);
+    }
+    if fds.has("ctl") {
+        return fds.socket("ctl", Kind::SeqPacket).map_err(|e| e.to_string());
+    }
+    Err("no control FD (expected DRV_CTL_FD or LISTEN_FDS 'ctl')".to_owned())
+}
+
 fn run() -> Result<(), String> {
     let args = Args::parse();
 
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
-    let wayland = fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string())?;
-    let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
+    let wayland = take_wayland_fd(&mut fds)?;
+    let ctl_fd = take_ctl_fd(&mut fds)?;
 
     let grants = ReflinkGrants::new(args.files.clone(), args.docs);
-    let door = Arc::new(
-        match args.vmd_sock {
-            Some(sock) => Door::open_vmd(sock),
-            None => Door::open(),
-        }
-        .map_err(|e| format!("drv-vmd: {e}"))?,
-    );
 
     let drv_ui::Session {
         globals,
@@ -549,6 +651,7 @@ fn run() -> Result<(), String> {
         layer_shell,
         files: args.files,
         grants,
+        peers: HashMap::new(),
         conns: HashMap::new(),
         queue: VecDeque::new(),
         dialog: None,
@@ -565,10 +668,8 @@ fn run() -> Result<(), String> {
         })
         .map_err(|e| format!("event loop: {e}"))?;
     thread::spawn(move || {
-        let err = door.serve(listener, "drv-files", move |sock, uid, policy| {
-            conn(tx.clone(), sock, uid, policy.name.clone())
-        });
-        drv_os::say!("drv-files: the socket: {err:?}");
+        serve_ctl(ctl_fd, tx);
+        drv_os::say!("drv-files: DRV_CTL_FD closed; exiting");
         process::exit(1);
     });
 
@@ -584,10 +685,7 @@ fn run() -> Result<(), String> {
             #[cfg(target_arch = "x86_64")]
             libc::SYS_rmdir,
         ]);
-        // The apps' connections come in, and drv-vmd is asked who they are.
-        allow.accept();
-        allow.socket(rustix::net::AddressFamily::UNIX.as_raw() as _)?;
-        allow.connect_unix().map(|_| ())
+        Ok(())
     })?;
 
     loop {
@@ -607,22 +705,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drv_policy::cap::PeerCaps;
 
     #[test]
-    fn cli_parses_reflink_only_flags_and_rejects_mode() {
+    fn cli_parses_reflink_only_flags_and_rejects_legacy_flags() {
         let args = Args::try_parse_from([
             "drv-files",
             "--files",
             "/var/lib/drv/files",
             "--docs",
             "/run/drv/doc",
-            "--vmd-sock",
-            "/run/drv2/vmd.sock",
         ])
         .unwrap();
         assert_eq!(args.files, PathBuf::from("/var/lib/drv/files"));
         assert_eq!(args.docs, PathBuf::from("/run/drv/doc"));
-        assert_eq!(args.vmd_sock, Some(PathBuf::from("/run/drv2/vmd.sock")));
+
+        assert!(Args::try_parse_from([
+            "drv-files",
+            "--files",
+            "/var/lib/drv/files",
+            "--vmd-sock",
+            "/run/drv2/vmd.sock",
+        ])
+        .is_err());
 
         assert!(Args::try_parse_from([
             "drv-files",
@@ -632,5 +737,103 @@ mod tests {
             "fuse",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn ctl_attach_connect_cap_authenticates_peer_and_detach_cleans_up() {
+        let (drv_ctl, srv_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let (srv_cap, cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let (tx, rx) = channel::channel::<Event>();
+
+        let ctl_thread = thread::spawn(move || serve_ctl(srv_ctl, tx));
+
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "browser-1".to_owned(),
+                app: "browser".to_owned(),
+                role: "files".to_owned(),
+                caps: PeerCaps {
+                    uid: Some(100101),
+                    ..Default::default()
+                },
+            },
+            &[srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(srv_cap);
+
+        // 0-RTT connect via capability FD and speak drv_files::wire directly.
+        let sock = cap::connect_cap(cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
+        seq::send(&sock, &ToFiles::Hello { version: wire::VERSION }, &[]).unwrap();
+        let (hello, _) = seq::recv::<FromFiles>(&sock).unwrap();
+        assert!(matches!(hello, FromFiles::Hello { version } if version == wire::VERSION));
+
+        seq::send(
+            &sock,
+            &ToFiles::Choose {
+                req: 7,
+                kind: Ask::Open,
+            },
+            &[],
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_attached = false;
+        let mut saw_new = false;
+        let mut saw_choose = false;
+        while !(saw_attached && saw_new && saw_choose) {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for drv-files events");
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    Event::PeerAttached { peer, app } => {
+                        assert_eq!(peer, "browser-1");
+                        assert_eq!(app, "browser");
+                        saw_attached = true;
+                    }
+                    Event::New { app, uid, .. } => {
+                        assert_eq!(app, "browser");
+                        assert_eq!(uid, 100101);
+                        saw_new = true;
+                    }
+                    Event::Choose { req, kind, .. } => {
+                        assert_eq!(req, 7);
+                        assert!(matches!(kind, Ask::Open));
+                        saw_choose = true;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        drop(sock);
+        drop(cli_cap);
+
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Detach {
+                peer: "browser-1".to_owned(),
+                role: Some("files".to_owned()),
+            },
+            &[],
+        )
+        .unwrap();
+        drop(drv_ctl);
+        ctl_thread.join().unwrap();
+
+        let mut saw_detached = false;
+        while !saw_detached {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for PeerDetached");
+            while let Ok(ev) = rx.try_recv() {
+                if let Event::PeerDetached { peer, app } = ev {
+                    assert_eq!(peer, "browser-1");
+                    assert_eq!(app, "browser");
+                    saw_detached = true;
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 }

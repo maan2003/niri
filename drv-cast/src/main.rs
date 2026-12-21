@@ -1,10 +1,11 @@
-//! Screen sharing, cameras and microphones, a supervisor service. Apps connect to fd
-//! `listener` (`drv_cast::wire`), each keyed on its uid and `drv-vmd`'s word for it. The
-//! person is asked at the shell (fd `shell`, `drv_shell::ask`): which screen, whether the
-//! camera or the microphone. A consented cast is started at the compositor (fd
-//! `compositor`, `drv_cast::compositor`), which names the PipeWire node; the app gets a
-//! PipeWire connection of ours that sees that node and nothing else (`pw`). Microphone and
-//! camera grants are written where WirePlumber enforces them, keyed on the uid.
+//! Screen sharing, cameras and microphones, a Ring 0 `drv` capability service. Ring 0 `drv`
+//! attaches each app peer over `DRV_CTL_FD` (`ControlMsg::Attach { peer, app, role: "cast", caps }`
+//! + 1 `SCM_RIGHTS` `server_cap_fd`); each stream accepted via `drv_policy::cap::accept_cap` is
+//! already authenticated as `(app, uid)` with zero filesystem sockets and zero `SO_PEERCRED`.
+//! The person is asked at the shell (`drv_shell::ask`): which screen, whether the camera or the
+//! microphone. A consented cast is started at the compositor (`drv_cast::compositor`), which names
+//! the PipeWire node; the app gets a PipeWire connection of ours (`SCM_RIGHTS` over
+//! `SOCK_SEQPACKET`, natively crossing into KVM guests) that sees that node and nothing else (`pw`).
 //!
 //! One thread owns every bit of state and hears everything as an [`Event`]: the apps'
 //! connections, the compositor, the shell and PipeWire each have a reader that only
@@ -14,16 +15,16 @@ mod pw;
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread;
 
 use drv_cast::compositor::{self, FromCompositor, Output, ToCompositor, Window};
 use drv_cast::wire::{self, Cursor, FromCast, Source, ToCast};
 use drv_os::fds::Kind;
-use drv_policy::door::Door;
+use drv_policy::cap::{self, ControlMsg, SockKind};
 use drv_policy::seq;
 use drv_shell::ask::{self, Choice, Request, Response};
 
@@ -46,6 +47,8 @@ fn device_name(device: Device) -> &'static str {
 
 /// Everything that happens, to the one thread that holds the state.
 pub enum Event {
+    PeerAttached { peer: String, app: String, uid: u32 },
+    PeerDetached { peer: String },
     AppNew { conn: u64, out: OwnedFd, app: String, uid: u32 },
     App { conn: u64, msg: ToCast },
     AppGone { conn: u64 },
@@ -109,7 +112,8 @@ struct Cast {
     compositor: OwnedFd,
     shell: OwnedFd,
     pw: Pw,
-    door: Arc<Door>,
+    /// Attached capability peers (`peer -> (app, uid)`) from `DRV_CTL_FD`.
+    peers: HashMap<String, (String, u32)>,
     events: mpsc::Sender<Event>,
     conns: HashMap<u64, Conn>,
     /// What the compositor last said it has; asked again with every cast request.
@@ -158,8 +162,30 @@ impl Cast {
         self.send(conn, FromCast::Failed { req, reason }, &[]);
     }
 
+    fn app_for_uid(&self, uid: u32) -> Option<String> {
+        if uid == 0 {
+            return None;
+        }
+        self.conns
+            .values()
+            .find(|c| c.uid == uid)
+            .map(|c| c.app.clone())
+            .or_else(|| {
+                self.peers
+                    .values()
+                    .find(|(_, u)| *u == uid)
+                    .map(|(app, _)| app.clone())
+            })
+    }
+
     fn on(&mut self, ev: Event) {
         match ev {
+            Event::PeerAttached { peer, app, uid } => {
+                self.peers.insert(peer, (app, uid));
+            }
+            Event::PeerDetached { peer } => {
+                self.peers.remove(&peer);
+            }
             Event::AppNew { conn, out, app, uid } => {
                 self.conns.insert(conn, Conn { out, app, uid, sessions: HashMap::new() });
             }
@@ -167,10 +193,13 @@ impl Cast {
             Event::AppGone { conn } => self.gone(conn),
             Event::Compositor(msg) => self.on_compositor(msg),
             Event::Shell(resp) => self.on_shell(resp),
-            Event::PwAsked { uid, device } => match self.door.who(uid) {
-                Ok(policy) => self.ask_device(policy.name.clone(), uid, device),
-                Err(err) => {
-                    drv_os::say!("drv-cast: uid {uid} asks for the {}: {err}", device_name(device));
+            Event::PwAsked { uid, device } => match self.app_for_uid(uid) {
+                Some(app) => self.ask_device(app, uid, device),
+                None => {
+                    drv_os::say!(
+                        "drv-cast: unknown uid {uid} asks for the {}",
+                        device_name(device)
+                    );
                     self.pw.answered(uid, device);
                 }
             },
@@ -496,8 +525,7 @@ impl Cast {
     /// The person said yes: the grant is written where WirePlumber reads it (the waiting
     /// stream links), and shown.
     fn grant_device(&mut self, uid: u32, device: Device) {
-        let app = self.conns.values().find(|c| c.uid == uid).map(|c| c.app.clone());
-        let app = app.or_else(|| self.door.who(uid).ok().map(|p| p.name.clone())).unwrap_or_else(|| format!("uid {uid}"));
+        let app = self.app_for_uid(uid).unwrap_or_else(|| format!("uid {uid}"));
         drv_os::say!("drv-cast: {app} (uid {uid}) may use the {}", device_name(device));
         let entry = self.devices.entry(uid).or_insert_with(|| (app, Vec::new()));
         if !entry.1.contains(&device) {
@@ -644,12 +672,109 @@ fn reader<T: serde::de::DeserializeOwned + Send + 'static>(
     });
 }
 
+/// Control loop on `DRV_CTL_FD`: handles `ControlMsg::Attach` (role `"cast"`) and
+/// `ControlMsg::Detach`, spawning one capability acceptor thread per attached peer.
+fn serve_ctl(ctl_fd: OwnedFd, tx: mpsc::Sender<Event>) {
+    let mut peers: HashMap<String, OwnedFd> = HashMap::new();
+    loop {
+        match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
+                if role != "cast" {
+                    drv_os::say!("drv-cast: ignoring attach for peer={peer:?} role={role:?}");
+                    continue;
+                }
+                if peer.is_empty() || app.is_empty() {
+                    drv_os::say!("drv-cast: ignoring attach with empty peer or app");
+                    continue;
+                }
+                if fds.len() != 1 {
+                    drv_os::say!(
+                        "drv-cast: attach for peer={peer:?} expected 1 fd, got {}",
+                        fds.len()
+                    );
+                    continue;
+                }
+                let server_cap_fd = fds.remove(0);
+                let uid = caps.uid.unwrap_or(0);
+                if let Some(old) = peers.remove(&peer) {
+                    let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                }
+                if let Ok(dup) = server_cap_fd.try_clone() {
+                    peers.insert(peer.clone(), dup);
+                }
+                let _ = tx.send(Event::PeerAttached {
+                    peer: peer.clone(),
+                    app: app.clone(),
+                    uid,
+                });
+                let tx_accept = tx.clone();
+                thread::spawn(move || {
+                    loop {
+                        match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                            Ok(Some(sock)) => {
+                                let tx = tx_accept.clone();
+                                let app = app.clone();
+                                thread::spawn(move || conn(tx, sock, uid, app));
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                drv_os::say!("drv-cast: accept_cap for {peer} ({app}): {err}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = tx_accept.send(Event::PeerDetached { peer });
+                });
+            }
+            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
+                if role.as_deref().is_none_or(|r| r == "cast") {
+                    if let Some(fd) = peers.remove(&peer) {
+                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drv_os::say!("drv-cast: DRV_CTL_FD: {err}");
+                break;
+            }
+        }
+    }
+    for (_, fd) in peers {
+        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+    }
+}
+
+fn take_ctl_fd(fds: &mut drv_os::fds::Fds) -> Result<OwnedFd, String> {
+    if let Some(ctl) = cap::inherited_fd("DRV_CTL_FD").map_err(|e| e.to_string())? {
+        return Ok(ctl);
+    }
+    if fds.has("ctl") {
+        return fds.socket("ctl", Kind::SeqPacket).map_err(|e| e.to_string());
+    }
+    Err("no control FD (expected DRV_CTL_FD or LISTEN_FDS 'ctl')".to_owned())
+}
+
+fn take_peer_seqpacket(
+    fds: &mut drv_os::fds::Fds,
+    name: &str,
+    cap_env: &str,
+) -> Result<OwnedFd, String> {
+    if fds.has(name) {
+        return fds.socket(name, Kind::SeqPacket).map_err(|e| e.to_string());
+    }
+    if let Some(cap_fd) = cap::inherited_fd(cap_env).map_err(|e| e.to_string())? {
+        return cap::connect_cap(cap_fd.as_raw_fd(), SockKind::Seqpacket)
+            .map_err(|e| format!("{cap_env}: {e}"));
+    }
+    Err(format!("no {name} socket (expected LISTEN_FDS '{name}' or {cap_env})"))
+}
+
 fn run() -> Result<(), String> {
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
-    let compositor = fds.socket("compositor", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let shell = fds.socket("shell", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
-    let door = Arc::new(Door::open().map_err(|e| format!("door: {e}"))?);
+    let compositor = take_peer_seqpacket(&mut fds, "compositor", "DRV_CAP_COMPOSITOR_FD")?;
+    let shell = take_peer_seqpacket(&mut fds, "shell", "DRV_CAP_ASK_FD")?;
+    let ctl_fd = take_ctl_fd(&mut fds)?;
     let (tx, rx) = mpsc::channel::<Event>();
     let pw = Pw::start(tx.clone()).map_err(|e| format!("{e:#}"))?;
 
@@ -662,12 +787,10 @@ fn run() -> Result<(), String> {
     reader(compositor, "the compositor", tx.clone(), Event::Compositor);
     reader(shell, "the shell", tx.clone(), Event::Shell);
     {
-        let (door, tx) = (door.clone(), tx.clone());
+        let tx = tx.clone();
         thread::spawn(move || {
-            let err = door.serve(listener, "drv-cast", move |sock, uid, policy| {
-                conn(tx.clone(), sock, uid, policy.name.clone())
-            });
-            drv_os::say!("drv-cast: the socket: {err:?}");
+            serve_ctl(ctl_fd, tx);
+            drv_os::say!("drv-cast: DRV_CTL_FD closed; exiting");
             process::exit(1);
         });
     }
@@ -676,7 +799,7 @@ fn run() -> Result<(), String> {
         compositor: compositor_out,
         shell: shell_out,
         pw,
-        door,
+        peers: HashMap::new(),
         events: tx,
         conns: HashMap::new(),
         outputs: Vec::new(),
@@ -699,5 +822,96 @@ fn main() {
     if let Err(err) = run() {
         drv_os::say!("drv-cast: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drv_policy::cap::PeerCaps;
+
+    #[test]
+    fn ctl_attach_connect_cap_and_detach_roundtrip() {
+        let (drv_ctl, srv_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let (srv_cap, cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let (tx, rx) = mpsc::channel::<Event>();
+
+        let ctl_thread = thread::spawn(move || serve_ctl(srv_ctl, tx));
+
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "meet-1".to_owned(),
+                app: "browser".to_owned(),
+                role: "cast".to_owned(),
+                caps: PeerCaps {
+                    uid: Some(100105),
+                    ..Default::default()
+                },
+            },
+            &[srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(srv_cap);
+
+        let sock = cap::connect_cap(cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
+        seq::send(&sock, &ToCast::Hello { version: wire::VERSION }, &[]).unwrap();
+        let (hello, _) = seq::recv::<FromCast>(&sock).unwrap();
+        assert!(matches!(hello, FromCast::Hello { version } if version == wire::VERSION));
+
+        seq::send(&sock, &ToCast::CameraPresent { req: 9 }, &[]).unwrap();
+
+        let timeout = std::time::Duration::from_secs(5);
+        let mut saw_attached = false;
+        let mut saw_new = false;
+        let mut saw_msg = false;
+        while !(saw_attached && saw_new && saw_msg) {
+            match rx.recv_timeout(timeout).unwrap() {
+                Event::PeerAttached { peer, app, uid } => {
+                    assert_eq!(peer, "meet-1");
+                    assert_eq!(app, "browser");
+                    assert_eq!(uid, 100105);
+                    saw_attached = true;
+                }
+                Event::AppNew { app, uid, .. } => {
+                    assert_eq!(app, "browser");
+                    assert_eq!(uid, 100105);
+                    saw_new = true;
+                }
+                Event::App {
+                    msg: ToCast::CameraPresent { req },
+                    ..
+                } => {
+                    assert_eq!(req, 9);
+                    saw_msg = true;
+                }
+                _ => {}
+            }
+        }
+
+        drop(sock);
+        drop(cli_cap);
+
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Detach {
+                peer: "meet-1".to_owned(),
+                role: Some("cast".to_owned()),
+            },
+            &[],
+        )
+        .unwrap();
+        drop(drv_ctl);
+        ctl_thread.join().unwrap();
+
+        loop {
+            match rx.recv_timeout(timeout).unwrap() {
+                Event::PeerDetached { peer } => {
+                    assert_eq!(peer, "meet-1");
+                    break;
+                }
+                _ => {}
+            }
+        }
     }
 }

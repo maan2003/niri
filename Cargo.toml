@@ -10,7 +10,6 @@ members = [
     "drv-cast",
     "drv-dbus-shim",
     "drv-ui",
-    "drv-supervisor",
     "drv-os",
     "drv-agent",
     "drv-fido",

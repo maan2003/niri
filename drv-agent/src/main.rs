@@ -1,22 +1,27 @@
-//! The ssh agent, a `sys-vault` VM service. OpenSSH's ssh-agent runs here, as this uid,
-//! with the authenticators' hidraw nodes (a udev rule makes them ours) and its socket in our
-//! private `/tmp`. This process fronts it on `AF_VSOCK` (`--vsock-listen`) or `AF_UNIX`
-//! (`--unix-listen`).
+//! The ssh agent, a pure capability-FD (`drv-cap`) service that works identically on Host
+//! (`AF_UNIX`) and inside a KVM `vault` VM (`AF_VSOCK`). OpenSSH's ssh-agent runs here, as
+//! this uid, with the authenticators' hidraw nodes (a udev rule makes them ours) and its
+//! socket in our private `/tmp`.
 //!
-//! Dom0 `drv-vmd` writes a newline-terminated JSON header
-//! (`{"uid":...,"app":...,"agent":...,"fido":[...]}\n`) before forwarding the SSH agent
-//! stream, and connections without `agent == true` are refused.
+//! Ring 0 `drv` (or `drv-guestd` inside `vault`) passes two inherited FDs:
+//! - `DRV_CTL_FD`: `SOCK_SEQPACKET` control link receiving `ControlMsg::Attach { peer, app,
+//!   role: "agent", caps }` + 1 `SCM_RIGHTS` `server_cap_fd` (and `ControlMsg::Detach`).
+//!   Each accepted stream FD is already authenticated as `app` (with `caps.agent == true`
+//!   verified for defense in depth) and speaks raw SSH agent protocol directly — zero JSON
+//!   headers, zero port numbers, zero filesystem door sockets.
+//! - `DRV_CAP_ASK_FD`: capability FD to Dom0 `drv-shell`, connected via 0-RTT
+//!   `connect_cap(..., SockKind::Seqpacket)` for PIN and touch prompts.
 //!
 //! The authenticator's PIN never passes through an app. When a granted app lists or signs
 //! while the agent holds no keys and an authenticator is plugged in, the door asks the
-//! person at Dom0 `drv-shell` (`--shell-sock`) and loads the resident keys with `ssh-add -K`
-//! itself. ssh-agent's own prompts while signing (the PIN of a verify-required key, a touch)
-//! come the same way: we are its askpass, reaching the door over a socket in our `/tmp`.
-//! WebAuthn on the same authenticators is drv-fido's door, a process of its own.
+//! person at Dom0 `drv-shell` and loads the resident keys with `ssh-add -K` itself.
+//! ssh-agent's own prompts while signing (the PIN of a verify-required key, a touch) come the
+//! same way: we are its askpass, reaching the door over a socket in our `/tmp`.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Read as _, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -24,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use drv_policy::door;
+use drv_policy::cap::{self, ControlMsg, SockKind};
 use drv_shell::ask::Client as Shell;
 
 const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
@@ -43,7 +48,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// The service: ssh-agent behind the door.
+    /// The service: ssh-agent behind `DRV_CTL_FD` + `DRV_CAP_ASK_FD`.
     Serve {
         /// ssh-agent's own socket, in our private /tmp.
         #[arg(long, default_value = "/tmp/ssh-agent")]
@@ -52,15 +57,6 @@ enum Cmd {
         ssh_agent: PathBuf,
         #[arg(long)]
         ssh_add: PathBuf,
-        /// Listen on `AF_VSOCK` (`VMADDR_CID_ANY`) on this port.
-        #[arg(long, conflicts_with = "unix_listen", required_unless_present = "unix_listen")]
-        vsock_listen: Option<u32>,
-        /// Listen on an `AF_UNIX` `SOCK_STREAM` socket at this path.
-        #[arg(long, conflicts_with = "vsock_listen", required_unless_present = "vsock_listen")]
-        unix_listen: Option<PathBuf>,
-        /// Path to `drv-shell`'s `agent-ask` `AF_UNIX` `SOCK_STREAM` socket.
-        #[arg(long)]
-        shell_sock: PathBuf,
     },
 }
 
@@ -87,17 +83,7 @@ fn main() {
             private,
             ssh_agent,
             ssh_add,
-            vsock_listen,
-            unix_listen,
-            shell_sock,
-        } => serve(
-            &private,
-            &ssh_agent,
-            &ssh_add,
-            vsock_listen,
-            unix_listen.as_deref(),
-            &shell_sock,
-        ),
+        } => serve(&private, &ssh_agent, &ssh_add),
     };
     if let Err(err) = result {
         drv_os::say!("drv-agent: {err}");
@@ -105,71 +91,17 @@ fn main() {
     }
 }
 
-enum VaultListener {
-    Vsock(OwnedFd),
-    Unix(UnixListener),
-}
+fn serve(private: &Path, ssh_agent: &Path, ssh_add: &Path) -> Result<(), String> {
+    let ctl_fd = cap::inherited_fd("DRV_CTL_FD")
+        .map_err(|e| format!("DRV_CTL_FD: {e}"))?
+        .ok_or_else(|| "DRV_CTL_FD is required".to_owned())?;
+    let ask_cap_fd = cap::inherited_fd("DRV_CAP_ASK_FD")
+        .map_err(|e| format!("DRV_CAP_ASK_FD: {e}"))?
+        .ok_or_else(|| "DRV_CAP_ASK_FD is required".to_owned())?;
 
-impl VaultListener {
-    fn accept(&self) -> io::Result<OwnedFd> {
-        match self {
-            VaultListener::Vsock(fd) => drv_os::vsock::accept(fd),
-            VaultListener::Unix(l) => l.accept().map(|(s, _)| OwnedFd::from(s)),
-        }
-    }
-}
-
-fn connect_shell_sock(path: &Path) -> Result<OwnedFd, String> {
-    let mut tries = 0;
-    loop {
-        match UnixStream::connect(path) {
-            Ok(stream) => return Ok(OwnedFd::from(stream)),
-            Err(err)
-                if tries < 60
-                    && matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) =>
-            {
-                tries += 1;
-                drv_os::say!(
-                    "drv-agent: shell socket {} not ready yet ({err}); retrying",
-                    path.display()
-                );
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(err) => return Err(format!("{}: {err}", path.display())),
-        }
-    }
-}
-
-fn bind_unix_listener(path: &Path) -> Result<UnixListener, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let _ = fs::remove_file(path);
-    UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn serve(
-    private: &Path,
-    ssh_agent: &Path,
-    ssh_add: &Path,
-    vsock_listen: Option<u32>,
-    unix_listen: Option<&Path>,
-    shell_sock: &Path,
-) -> Result<(), String> {
-    let vault_listener = if let Some(port) = vsock_listen {
-        VaultListener::Vsock(
-            drv_os::vsock::listen(port).map_err(|e| format!("vsock port {port}: {e}"))?,
-        )
-    } else if let Some(path) = unix_listen {
-        VaultListener::Unix(bind_unix_listener(path)?)
-    } else {
-        return Err("one of --vsock-listen or --unix-listen is required".to_owned());
-    };
-
-    let shell_fd = connect_shell_sock(shell_sock)?;
+    let shell_fd = cap::connect_cap(ask_cap_fd.as_raw_fd(), SockKind::Seqpacket)
+        .map_err(|e| format!("DRV_CAP_ASK_FD connect: {e}"))?;
+    drop(ask_cap_fd);
 
     let _ = fs::remove_file(ASKPASS);
     let askpass = UnixListener::bind(ASKPASS).map_err(|e| format!("{ASKPASS}: {e}"))?;
@@ -196,7 +128,7 @@ fn serve(
         std::thread::sleep(Duration::from_millis(20));
     }
     let shell = Shell::start(shell_fd, "drv-agent")?;
-    drv_os::say!("drv-agent: serving the vault door");
+    drv_os::say!("drv-agent: serving via DRV_CTL_FD");
     let door = Arc::new(Door {
         private: private.to_owned(),
         ssh_add: ssh_add.to_owned(),
@@ -207,17 +139,8 @@ fn serve(
     let asked = door.clone();
     std::thread::spawn(move || asked.serve_askpass(askpass));
 
-    loop {
-        let stream = match vault_listener.accept() {
-            Ok(stream) => stream,
-            Err(err) => {
-                drv_os::say!("drv-agent: accept: {err}");
-                continue;
-            }
-        };
-        let door = door.clone();
-        std::thread::spawn(move || door.vault_client(stream));
-    }
+    door.serve_ctl(ctl_fd);
+    Ok(())
 }
 
 struct Door {
@@ -231,25 +154,94 @@ struct Door {
 }
 
 impl Door {
-    /// One `sys-vault` client: reads the Dom0 `drv-vmd` JSON header, enforces `agent == true`,
-    /// and forwards SSH agent messages.
-    fn vault_client(&self, stream: OwnedFd) {
-        let (uid, policy) = match door::read_vault_peer(&stream) {
-            Ok(peer) => peer,
-            Err(err) => {
-                drv_os::say!("drv-agent: invalid vault peer header: {err}");
-                return;
+    /// Control loop on `DRV_CTL_FD`: accepts `ControlMsg::Attach` (role `"agent"`, verifying
+    /// `caps.agent == true` for defense in depth) and `ControlMsg::Detach`.
+    fn serve_ctl(self: Arc<Self>, ctl_fd: OwnedFd) {
+        let mut peers: HashMap<String, OwnedFd> = HashMap::new();
+        loop {
+            match cap::recv_control(ctl_fd.as_raw_fd()) {
+                Ok(Some((
+                    ControlMsg::Attach {
+                        peer,
+                        app,
+                        role,
+                        caps,
+                    },
+                    mut fds,
+                ))) => {
+                    if role != "agent" {
+                        drv_os::say!(
+                            "drv-agent: ignoring attach for peer={peer:?} role={role:?}"
+                        );
+                        continue;
+                    }
+                    if peer.is_empty() || app.is_empty() {
+                        drv_os::say!("drv-agent: ignoring attach with empty peer or app");
+                        continue;
+                    }
+                    if !caps.agent {
+                        drv_os::say!(
+                            "drv-agent: refused {peer} ({app}): caps.agent is false"
+                        );
+                        continue;
+                    }
+                    if fds.len() != 1 {
+                        drv_os::say!(
+                            "drv-agent: attach for peer={peer:?} expected 1 fd, got {}",
+                            fds.len()
+                        );
+                        continue;
+                    }
+                    let server_cap_fd = fds.remove(0);
+                    let uid = caps.uid.unwrap_or(0);
+                    if let Some(old) = peers.remove(&peer) {
+                        let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                    }
+                    if let Ok(dup) = server_cap_fd.try_clone() {
+                        peers.insert(peer.clone(), dup);
+                    }
+                    let door = self.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                                Ok(Some(stream)) => {
+                                    let door = door.clone();
+                                    let app = app.clone();
+                                    std::thread::spawn(move || {
+                                        if let Err(err) =
+                                            door.client(&app, uid, File::from(stream))
+                                        {
+                                            drv_os::say!("drv-agent: {app} (uid {uid}): {err}");
+                                        }
+                                    });
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    drv_os::say!(
+                                        "drv-agent: accept_cap for {peer} ({app}): {err}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
+                    if role.as_deref().is_none_or(|r| r == "agent") {
+                        if let Some(fd) = peers.remove(&peer) {
+                            let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    drv_os::say!("drv-agent: DRV_CTL_FD: {err}");
+                    break;
+                }
             }
-        };
-        if !policy.agent {
-            drv_os::say!(
-                "drv-agent: refused {} (uid {uid}): agent not granted",
-                policy.name
-            );
-            return;
         }
-        if let Err(err) = self.client(&policy.name, uid, File::from(stream)) {
-            drv_os::say!("drv-agent: {} (uid {uid}): {err}", policy.name);
+        for (_, fd) in peers {
+            let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
         }
     }
 
@@ -483,11 +475,12 @@ fn write_message(to: &mut impl io::Write, body: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drv_policy::cap::PeerCaps;
     use drv_policy::seq;
     use drv_shell::ask;
 
     #[test]
-    fn cli_parses_vault_flags_and_rejects_conflict() {
+    fn cli_parses_cap_serve_flags_and_rejects_legacy_flags() {
         let parsed = Args::try_parse_from([
             "drv-agent",
             "serve",
@@ -495,72 +488,42 @@ mod tests {
             "/bin/ssh-agent",
             "--ssh-add",
             "/bin/ssh-add",
-            "--vsock-listen",
-            "6001",
-            "--shell-sock",
-            "/run/drv/agent-ask.sock",
         ])
         .unwrap();
         match parsed.command {
             Cmd::Serve {
-                vsock_listen,
-                unix_listen,
-                shell_sock,
-                ..
+                private,
+                ssh_agent,
+                ssh_add,
             } => {
-                assert_eq!(vsock_listen, Some(6001));
-                assert_eq!(unix_listen, None);
-                assert_eq!(shell_sock, PathBuf::from("/run/drv/agent-ask.sock"));
+                assert_eq!(private, PathBuf::from("/tmp/ssh-agent"));
+                assert_eq!(ssh_agent, PathBuf::from("/bin/ssh-agent"));
+                assert_eq!(ssh_add, PathBuf::from("/bin/ssh-add"));
             }
         }
 
-        // Mutually exclusive listeners rejected.
-        assert!(Args::try_parse_from([
-            "drv-agent",
-            "serve",
-            "--ssh-agent",
-            "/bin/ssh-agent",
-            "--ssh-add",
-            "/bin/ssh-add",
-            "--vsock-listen",
-            "6001",
-            "--unix-listen",
-            "/tmp/agent.sock",
-            "--shell-sock",
-            "/run/drv/agent-ask.sock",
-        ])
-        .is_err());
-
-        // Missing listener rejected.
-        assert!(Args::try_parse_from([
-            "drv-agent",
-            "serve",
-            "--ssh-agent",
-            "/bin/ssh-agent",
-            "--ssh-add",
-            "/bin/ssh-add",
-            "--shell-sock",
-            "/run/drv/agent-ask.sock",
-        ])
-        .is_err());
-
-        // Missing --shell-sock rejected.
-        assert!(Args::try_parse_from([
-            "drv-agent",
-            "serve",
-            "--ssh-agent",
-            "/bin/ssh-agent",
-            "--ssh-add",
-            "/bin/ssh-add",
-            "--vsock-listen",
-            "6001",
-        ])
-        .is_err());
+        // Legacy flags are rejected.
+        for legacy in [
+            &["--vsock-listen", "6001"][..],
+            &["--unix-listen", "/tmp/agent.sock"][..],
+            &["--shell-sock", "/run/drv/agent-ask.sock"][..],
+        ] {
+            let mut argv = vec![
+                "drv-agent",
+                "serve",
+                "--ssh-agent",
+                "/bin/ssh-agent",
+                "--ssh-add",
+                "/bin/ssh-add",
+            ];
+            argv.extend_from_slice(legacy);
+            assert!(Args::try_parse_from(argv).is_err());
+        }
     }
 
     #[test]
-    fn vault_client_enforces_agent_grant_and_forwards_messages() {
-        let dir = std::env::temp_dir().join(format!("drv-agent-vault-{}", std::process::id()));
+    fn ctl_attach_enforces_agent_cap_and_forwards_raw_ssh_agent_messages() {
+        let dir = std::env::temp_dir().join(format!("drv-agent-cap-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let private_sock = dir.join("ssh-agent.sock");
         let _ = fs::remove_file(&private_sock);
@@ -586,8 +549,10 @@ mod tests {
             }
         });
 
-        let (shell_client_fd, shell_server_fd) = seq::stream_pair().unwrap();
+        // Connect shell ask client via capability FD!
+        let (ask_srv_cap, ask_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
         let shell_server = std::thread::spawn(move || {
+            let shell_server_fd = cap::accept_cap(ask_srv_cap.as_raw_fd()).unwrap().unwrap();
             let (hello, _) = seq::recv::<ask::Request>(&shell_server_fd).unwrap();
             assert!(matches!(hello, ask::Request::Hello { .. }));
             seq::send(
@@ -600,6 +565,8 @@ mod tests {
             .unwrap();
             shell_server_fd
         });
+        let shell_client_fd =
+            cap::connect_cap(ask_cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
         let shell = Shell::start(shell_client_fd, "drv-agent-test").unwrap();
         std::mem::forget(shell_server.join().unwrap());
 
@@ -611,26 +578,65 @@ mod tests {
             signing: Mutex::new(Vec::new()),
         });
 
-        // 1) Refused when agent == false.
-        let (mut c_denied, s_denied) = UnixStream::pair().unwrap();
-        c_denied
-            .write_all(b"{\"uid\":100105,\"app\":\"browser\",\"agent\":false,\"fido\":[]}\n")
-            .unwrap();
-        door.vault_client(OwnedFd::from(s_denied));
-        assert!(read_message(&mut c_denied).unwrap().is_none());
+        let (drv_ctl, agent_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let ctl_thread = {
+            let door = door.clone();
+            std::thread::spawn(move || door.serve_ctl(agent_ctl))
+        };
 
-        // 2) Allowed when agent == true; trailing SSH agent frame is preserved and forwarded.
-        let (mut c_ok, s_ok) = UnixStream::pair().unwrap();
-        c_ok.write_all(b"{\"uid\":100103,\"app\":\"terminal\",\"agent\":true,\"fido\":[]}\n")
-            .unwrap();
+        // 1) Refused when caps.agent == false (server drops server_cap_fd immediately).
+        let (denied_srv_cap, denied_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "browser-1".to_owned(),
+                app: "browser".to_owned(),
+                role: "agent".to_owned(),
+                caps: PeerCaps {
+                    agent: false,
+                    uid: Some(100105),
+                    ..Default::default()
+                },
+            },
+            &[denied_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(denied_srv_cap);
+
+        // 2) Allowed when caps.agent == true; client speaks raw SSH agent protocol directly
+        //    with ZERO JSON header!
+        let (ok_srv_cap, ok_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "terminal-1".to_owned(),
+                app: "terminal".to_owned(),
+                role: "agent".to_owned(),
+                caps: PeerCaps {
+                    agent: true,
+                    uid: Some(100103),
+                    ..Default::default()
+                },
+            },
+            &[ok_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(ok_srv_cap);
+
+        let mut c_ok =
+            UnixStream::from(cap::connect_cap(ok_cli_cap.as_raw_fd(), SockKind::Stream).unwrap());
         write_message(&mut c_ok, &[SSH_AGENTC_REQUEST_IDENTITIES]).unwrap();
         c_ok.shutdown(std::net::Shutdown::Write).unwrap();
 
-        let d2 = door.clone();
-        let worker = std::thread::spawn(move || d2.vault_client(OwnedFd::from(s_ok)));
         let resp = read_message(&mut c_ok).unwrap().unwrap();
         assert_eq!(resp, vec![SSH_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 1]);
-        worker.join().unwrap();
+
+        // Denied peer's server_cap_fd was dropped when refused, so connect_cap fails with EPIPE/ECONNRESET.
+        assert!(cap::connect_cap(denied_cli_cap.as_raw_fd(), SockKind::Stream).is_err());
+
+        drop(ok_cli_cap);
+        drop(drv_ctl);
+        ctl_thread.join().unwrap();
         agent_thread.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);

@@ -245,13 +245,17 @@ pub struct SavedKeyboardState {
 
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
-    /// `drv 2.0` admin socket guard (unlinks socket on drop).
+    /// Calloop token for Ring 0 `drv`'s `DRV_CTL_FD` (`SOCK_SEQPACKET`).
+    pub drv_ctl_token: Option<RegistrationToken>,
+    /// Capability FD (`DRV_CAP_LAUNCHER_FD`) for `spawn "<app>"` requests.
+    pub drv_launcher_cap: Option<Arc<OwnedFd>>,
+    /// `drv 2.0` admin socket guard (unlinks socket on drop; optional for headless tests).
     pub drv2_admin_socket: Option<crate::drv2::AdminSocketGuard>,
     /// Calloop token for the `drv 2.0` admin listener.
     pub drv2_admin_token: Option<RegistrationToken>,
-    /// Active `drv 2.0` per-VM Wayland listeners keyed by `vm_id`.
+    /// Active `drv 2.0` per-VM Wayland capability FDs / listeners keyed by `vm_id`.
     pub drv2_vm_listeners: HashMap<String, RegistrationToken>,
-    /// Path to `drv-vmd`'s socket (`DRV2_VMD_SOCK`) for `spawn "<app>"` requests.
+    /// Optional fallback path to `drv-vmd`'s socket (`DRV2_VMD_SOCK`) for `spawn "<app>"`.
     pub drv2_vmd_sock: Option<PathBuf>,
     /// The poke line to drv-shell, from the supervisor: `show-launcher` writes a byte to it.
     pub menu: Option<std::os::unix::net::UnixStream>,
@@ -3205,6 +3209,8 @@ impl Niri {
             #[cfg(feature = "xdp-gnome-screencast")]
             casting: screencasting,
 
+            drv_ctl_token: None,
+            drv_launcher_cap: None,
             drv2_admin_socket: None,
             drv2_admin_token: None,
             drv2_vm_listeners: HashMap::new(),
@@ -3222,20 +3228,101 @@ impl Niri {
         niri
     }
 
-    /// Asks `drv-vmd` (over `DRV2_VMD_SOCK`) to start the named app. Only a name:
-    /// arguments and environment come from the app's VM config, so a key binding is just a
-    /// launcher.
+    /// Asks Ring 0 `drv` (over `DRV_CAP_LAUNCHER_FD`, or fallback `DRV2_VMD_SOCK`) to start the
+    /// named app. Only a name: arguments and environment come from the app's VM config, so a key
+    /// binding is just a launcher.
     pub fn launch(&mut self, command: Vec<String>) {
         let [app] = command.as_slice() else {
             warn!("spawn takes exactly one app name, got {command:?}");
             return;
         };
         let app = app.clone();
-        if let Some(vmd_sock) = self.drv2_vmd_sock.clone() {
+        if let Some(cap_fd) = self.drv_launcher_cap.clone() {
+            crate::drv2::spawn_app_cap(cap_fd, app);
+        } else if let Some(vmd_sock) = self.drv2_vmd_sock.clone() {
             crate::drv2::spawn_app(vmd_sock, app);
         } else {
-            warn!("cannot launch {app:?}: DRV2_VMD_SOCK is not set");
+            warn!("cannot launch {app:?}: neither DRV_CAP_LAUNCHER_FD nor DRV2_VMD_SOCK is set");
         }
+    }
+
+    /// Register Ring 0 `drv`'s `DRV_CTL_FD` (`SOCK_SEQPACKET`) on the compositor's Calloop event
+    /// loop. Requires zero filesystem sockets.
+    pub fn start_drv_ctl(&mut self, ctl_fd: OwnedFd) -> anyhow::Result<()> {
+        if let Some(old_token) = self.drv_ctl_token.take() {
+            self.event_loop.remove(old_token);
+        }
+        let token = crate::drv2::serve_drv_ctl(&self.event_loop, ctl_fd)
+            .context("error registering DRV_CTL_FD on event loop")?;
+        info!("polling Ring 0 drv control channel (DRV_CTL_FD)");
+        self.drv_ctl_token = Some(token);
+        Ok(())
+    }
+
+    /// Register a per-VM Wayland capability FD (`server_cap_fd`) received via `DRV_CTL_FD`
+    /// `ControlMsg::Attach`. Every client accepted via `drv_policy::cap::accept_cap` is directly
+    /// tagged with its unforgeable VM identity without any filesystem socket or `SO_PEERCRED`.
+    pub fn register_vm_cap(
+        &mut self,
+        identity: crate::drv2::VmIdentity,
+        server_cap_fd: OwnedFd,
+    ) -> Result<(), String> {
+        use std::os::fd::AsRawFd as _;
+
+        crate::drv2::set_nonblocking(server_cap_fd.as_raw_fd())
+            .map_err(|err| format!("failed to set VM capability fd nonblocking: {err}"))?;
+
+        let vm_id = identity.vm_id.clone();
+        let policy = Arc::new(identity.to_app_policy());
+        let vm = Arc::new(identity);
+
+        if let Some(old_token) = self.drv2_vm_listeners.remove(&vm_id) {
+            info!("replacing existing drv2 VM capability source for vm_id={vm_id:?}");
+            self.event_loop.remove(old_token);
+        }
+
+        let source = Generic::new(server_cap_fd, Interest::READ, Mode::Level);
+        let vm_for_cb = vm.clone();
+        let policy_for_cb = policy.clone();
+        let token = self
+            .event_loop
+            .insert_source(source, move |_, cap_fd, state| {
+                loop {
+                    match drv_policy::cap::accept_cap(cap_fd.as_raw_fd()) {
+                        Ok(Some(client_fd)) => state.niri.insert_vm_client(
+                            UnixStream::from(client_fd),
+                            vm_for_cb.clone(),
+                            policy_for_cb.clone(),
+                        ),
+                        Ok(None) => {
+                            info!(
+                                "drv2 VM capability EOF for vm_id={:?}; cleaning up peer",
+                                vm_for_cb.vm_id
+                            );
+                            state.niri.drv2_vm_listeners.remove(&vm_for_cb.vm_id);
+                            return Ok(PostAction::Remove);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            warn!(
+                                "error accepting capability client for vm_id={:?}: {err}",
+                                vm_for_cb.vm_id
+                            );
+                            state.niri.drv2_vm_listeners.remove(&vm_for_cb.vm_id);
+                            return Ok(PostAction::Remove);
+                        }
+                    }
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|err| format!("failed to insert VM capability fd into event loop: {err}"))?;
+
+        info!(
+            "registered drv2 VM capability: vm_id={:?} app={:?} disposable={} globals={:?}",
+            vm.vm_id, vm.app, vm.disposable, vm.globals
+        );
+        self.drv2_vm_listeners.insert(vm_id, token);
+        Ok(())
     }
 
     /// Bind and register the `drv 2.0` admin Unix socket on the compositor's Calloop event loop.

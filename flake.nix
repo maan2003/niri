@@ -58,7 +58,6 @@
             root = ./.;
             fileset = lib.fileset.unions [
               ./niri-config
-              ./drv-supervisor
               ./drv-os
               ./niri-ipc
               ./drv-policy
@@ -101,12 +100,10 @@
 
           strictDeps = true;
 
-          # The supervisor, the D-Bus shim, and the set's services ship with the compositor.
+          # The D-Bus shim and the set's services ship with the compositor.
           cargoBuildFlags = [
             "-p"
             "niri"
-            "-p"
-            "drv-supervisor"
             "-p"
             "drv-seat"
             "-p"

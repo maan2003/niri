@@ -1585,6 +1585,7 @@ dependencies = [
  "pipewire",
  "rustix 1.1.4",
  "serde",
+ "serde_json",
  "zbus",
 ]
 
@@ -1636,6 +1637,7 @@ dependencies = [
 name = "drv-policy"
 version = "26.4.0"
 dependencies = [
+ "libc",
  "postcard",
  "rustix 1.1.4",
  "serde",
@@ -1669,16 +1671,6 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
-]
-
-[[package]]
-name = "drv-supervisor"
-version = "26.4.0"
-dependencies = [
- "clap",
- "drv-os",
- "libc",
- "rustix 1.1.4",
 ]
 
 [[package]]

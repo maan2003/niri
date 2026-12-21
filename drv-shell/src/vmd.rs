@@ -1,16 +1,24 @@
-//! Client for `drv-vmd`'s `AF_UNIX` `SOCK_STREAM` JSON-line protocol (drv 2.0).
+//! Launcher client for Ring 0 `drv` (`DRV_CAP_LAUNCHER_FD` via 0-RTT `connect_cap`, with
+//! optional `--vmd-sock` / `DRV2_VMD_SOCK` Unix-path fallback when unset).
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use drv_policy::cap::{self, SockKind};
 use serde::{Deserialize, Serialize};
 
-/// Environment variable naming `drv-vmd`'s Unix socket path.
+/// Environment variable naming the capability FD for the launcher (`list` / `spawn`).
+pub const ENV_CAP_LAUNCHER_FD: &str = "DRV_CAP_LAUNCHER_FD";
+
+/// Optional fallback environment variable naming `drv-vmd`'s Unix socket path.
 pub const ENV_VMD_SOCK: &str = "DRV2_VMD_SOCK";
 
-/// Default `drv-vmd` socket path in drv 2.0.
+/// Default fallback `drv-vmd` socket path when neither `DRV_CAP_LAUNCHER_FD` nor
+/// `--vmd-sock` / `DRV2_VMD_SOCK` is set.
 pub const DEFAULT_VMD_SOCK: &str = "/run/drv2/vmd.sock";
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,11 +34,11 @@ fn default_true() -> bool {
     true
 }
 
-/// One configured app reported by `drv-vmd`'s `list` op.
+/// One configured app reported by the launcher's `list` op.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct VmdApp {
     pub name: String,
-    /// App UID in drv 2.0 (defaults to 0 if omitted by older daemons).
+    /// App UID in drv 2.0 (defaults to 0 if omitted).
     #[serde(default)]
     pub uid: u32,
     /// Whether this app should appear in the launcher menu (defaults to true).
@@ -47,7 +55,7 @@ struct ListResponse {
     error: Option<String>,
 }
 
-/// Successful reply from `drv-vmd`'s `spawn` op.
+/// Successful reply from the launcher's `spawn` op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnReply {
     pub vm_id: Option<String>,
@@ -65,26 +73,48 @@ struct SpawnResponse {
     error: Option<String>,
 }
 
-/// Thin client speaking single-line JSON over `AF_UNIX` `SOCK_STREAM` to `drv-vmd`.
+#[derive(Debug, Clone)]
+enum Transport {
+    Cap(Arc<OwnedFd>),
+    UnixPath(PathBuf),
+}
+
+/// Thin launcher client speaking single-line JSON over `DRV_CAP_LAUNCHER_FD` (or optional
+/// `AF_UNIX` path fallback).
 #[derive(Debug, Clone)]
 pub struct VmdClient {
-    sock_path: PathBuf,
+    transport: Transport,
 }
 
 impl VmdClient {
-    pub fn new(sock_path: impl Into<PathBuf>) -> Self {
+    pub fn from_cap(cap_fd: OwnedFd) -> Self {
         Self {
-            sock_path: sock_path.into(),
+            transport: Transport::Cap(Arc::new(cap_fd)),
         }
     }
 
-    #[allow(dead_code)]
-    pub fn sock_path(&self) -> &Path {
-        &self.sock_path
+    pub fn new(sock_path: impl Into<PathBuf>) -> Self {
+        Self {
+            transport: Transport::UnixPath(sock_path.into()),
+        }
+    }
+
+    pub fn uses_unix_path(&self) -> bool {
+        matches!(self.transport, Transport::UnixPath(_))
+    }
+
+    fn connect(&self) -> io::Result<UnixStream> {
+        match &self.transport {
+            Transport::Cap(cap_fd) => {
+                let fd = cap::connect_cap(cap_fd.as_raw_fd(), SockKind::Stream)?;
+                Ok(UnixStream::from(fd))
+            }
+            Transport::UnixPath(path) => UnixStream::connect(path),
+        }
     }
 
     fn roundtrip<R: for<'de> Deserialize<'de>>(&self, req: &Request<'_>) -> io::Result<R> {
-        let mut stream = UnixStream::connect(&self.sock_path)?;
+        let mut stream = self.connect()?;
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
@@ -100,20 +130,20 @@ impl VmdClient {
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "drv-vmd closed connection before replying",
+                "launcher closed connection before replying",
             ));
         }
         serde_json::from_str(&line)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
 
-    /// Queries `drv-vmd` for all configured apps, sorted by name.
+    /// Queries the launcher for all configured apps, sorted by name.
     pub fn list_apps(&self) -> io::Result<Vec<VmdApp>> {
         let resp: ListResponse = self.roundtrip(&Request::List)?;
         if !resp.ok {
             return Err(io::Error::other(
                 resp.error
-                    .unwrap_or_else(|| "drv-vmd list failed".to_owned()),
+                    .unwrap_or_else(|| "launcher list failed".to_owned()),
             ));
         }
         let mut apps = resp.apps;
@@ -121,29 +151,19 @@ impl VmdClient {
         Ok(apps)
     }
 
-    /// Requests `drv-vmd` to boot or spawn inside `app`'s VM.
+    /// Requests the launcher to boot or spawn inside `app`'s VM.
     pub fn spawn(&self, app: &str) -> io::Result<SpawnReply> {
         let resp: SpawnResponse = self.roundtrip(&Request::Spawn { app })?;
         if !resp.ok {
             return Err(io::Error::other(
                 resp.error
-                    .unwrap_or_else(|| "drv-vmd spawn failed".to_owned()),
+                    .unwrap_or_else(|| "launcher spawn failed".to_owned()),
             ));
         }
         Ok(SpawnReply {
             vm_id: resp.vm_id,
             pid: resp.pid,
         })
-    }
-
-    /// Resolves a peer UID to its configured app name via `drv-vmd` `list`.
-    /// Returns `Ok(None)` if no app with that UID is registered (or if `uid == 0`).
-    pub fn resolve_uid(&self, uid: u32) -> io::Result<Option<String>> {
-        if uid == 0 {
-            return Ok(None);
-        }
-        let apps = self.list_apps()?;
-        Ok(apps.into_iter().find(|a| a.uid == uid).map(|a| a.name))
     }
 }
 
@@ -170,6 +190,87 @@ mod tests {
     }
 
     #[test]
+    fn cap_launcher_list_and_spawn_roundtrip() {
+        let (srv_cap, cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+
+        let server = thread::spawn(move || {
+            let mut received = Vec::new();
+            // 1. list
+            {
+                let fd = cap::accept_cap(srv_cap.as_raw_fd()).unwrap().unwrap();
+                let mut stream = UnixStream::from(fd);
+                let mut req = String::new();
+                BufReader::new(&stream).read_line(&mut req).unwrap();
+                received.push(req);
+                let reply = concat!(
+                    r#"{"ok":true,"apps":["#,
+                    r#"{"name":"terminal","uid":100102,"menu":true},"#,
+                    r#"{"name":"browser","uid":100101,"menu":true},"#,
+                    r#"{"name":"vault","uid":100103,"menu":false}"#,
+                    r#"]}"#,
+                    "\n"
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            // 2. spawn
+            {
+                let fd = cap::accept_cap(srv_cap.as_raw_fd()).unwrap().unwrap();
+                let mut stream = UnixStream::from(fd);
+                let mut req = String::new();
+                BufReader::new(&stream).read_line(&mut req).unwrap();
+                received.push(req);
+                stream
+                    .write_all(b"{\"ok\":true,\"vm_id\":\"browser-1\",\"pid\":4242}\n")
+                    .unwrap();
+            }
+            received
+        });
+
+        let client = VmdClient::from_cap(cli_cap);
+        assert!(!client.uses_unix_path());
+
+        let apps = client.list_apps().unwrap();
+        assert_eq!(
+            apps,
+            vec![
+                VmdApp {
+                    name: "browser".to_owned(),
+                    uid: 100101,
+                    menu: true,
+                },
+                VmdApp {
+                    name: "terminal".to_owned(),
+                    uid: 100102,
+                    menu: true,
+                },
+                VmdApp {
+                    name: "vault".to_owned(),
+                    uid: 100103,
+                    menu: false,
+                },
+            ]
+        );
+
+        let reply = client.spawn("browser").unwrap();
+        assert_eq!(
+            reply,
+            SpawnReply {
+                vm_id: Some("browser-1".to_owned()),
+                pid: Some(4242),
+            }
+        );
+
+        let received = server.join().unwrap();
+        assert_eq!(
+            received,
+            vec![
+                "{\"op\":\"list\"}\n".to_owned(),
+                "{\"op\":\"spawn\",\"app\":\"browser\"}\n".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn list_apps_parses_response_and_sorts_by_name() {
         let (dir, sock) = temp_sock_path("list");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -191,6 +292,7 @@ mod tests {
         });
 
         let client = VmdClient::new(&sock);
+        assert!(client.uses_unix_path());
         let apps = client.list_apps().unwrap();
         let received = server.join().unwrap();
 
@@ -271,38 +373,6 @@ mod tests {
             ]
         );
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_uid_maps_peer_uid_to_app_name() {
-        let (dir, sock) = temp_sock_path("resolve");
-        let listener = UnixListener::bind(&sock).unwrap();
-
-        let server = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut req = String::new();
-                BufReader::new(&stream).read_line(&mut req).unwrap();
-                let reply = concat!(
-                    r#"{"ok":true,"apps":["#,
-                    r#"{"name":"browser","uid":100101},"#,
-                    r#"{"name":"mail","uid":100105},"#,
-                    r#"{"name":"legacy"}"#,
-                    r#"],"vms":[]}"#,
-                    "\n"
-                );
-                stream.write_all(reply.as_bytes()).unwrap();
-            }
-        });
-
-        let client = VmdClient::new(&sock);
-        assert_eq!(client.resolve_uid(100105).unwrap().as_deref(), Some("mail"));
-        assert_eq!(client.resolve_uid(999999).unwrap(), None);
-        // UID 0 never falsely matches entries whose uid defaulted to 0.
-        assert_eq!(client.resolve_uid(0).unwrap(), None);
-
-        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

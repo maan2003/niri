@@ -10,14 +10,15 @@
 //! host, and the relying party must equal it too: no registrable-suffix rule here yet, a
 //! browser behind this door will need one.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use drv_fido::wire::{Reply, Request};
-use drv_policy::door;
+use drv_policy::cap::{self, ControlMsg};
 use drv_policy::{AppPolicy, seq};
 use drv_shell::ask::Client as Shell;
 use libwebauthn::UvUpdate;
@@ -36,11 +37,15 @@ use libwebauthn::webauthn::error::{PlatformError, WebAuthnError};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tokio::sync::{Notify, broadcast};
 
-/// Accepts forever in `sys-vault` VM mode (`AF_VSOCK` or `AF_UNIX` `SOCK_STREAM`). Each
-/// connection starts with a newline-terminated JSON [`drv_policy::door::VaultPeer`] header
-/// sent by Dom0 `drv-vmd`, followed by one length-prefixed postcard [`Request`].
-pub fn serve_vault(
-    mut accept: impl FnMut() -> std::io::Result<OwnedFd>,
+/// Serves `DRV_CTL_FD` in pure capability-FD mode (works identically on Host `AF_UNIX` and
+/// inside KVM `vault` `AF_VSOCK`).
+///
+/// On `ControlMsg::Attach { peer, app, role: "fido", caps }` + `[server_cap_fd]`, verifies
+/// `!caps.fido_origins.is_empty()` for defense in depth and spawns an acceptor calling
+/// `drv_policy::cap::accept_cap(server_cap_fd)`. Each accepted connection speaks
+/// `drv_fido::wire` directly (`seq::recv` / `seq::send`, zero JSON peer header).
+pub fn serve_cap(
+    ctl_fd: OwnedFd,
     shell: Arc<Shell>,
     psl: Option<Arc<dyn PublicSuffixList>>,
 ) -> std::io::Result<()> {
@@ -51,31 +56,103 @@ pub fn serve_vault(
             .build()?,
     );
     let one = Arc::new(Mutex::new(()));
-    loop {
-        let sock = accept()?;
-        let (one, runtime, shell, psl) =
-            (one.clone(), runtime.clone(), shell.clone(), psl.clone());
-        std::thread::spawn(move || {
-            handle_vault_connection(sock, &one, &runtime, &shell, psl.as_deref());
-        });
-    }
-}
+    let mut peers: HashMap<String, OwnedFd> = HashMap::new();
 
-fn handle_vault_connection(
-    sock: OwnedFd,
-    one: &Mutex<()>,
-    runtime: &tokio::runtime::Runtime,
-    shell: &Arc<Shell>,
-    psl: Option<&dyn PublicSuffixList>,
-) {
-    let (uid, policy) = match door::read_vault_peer(&sock) {
-        Ok(peer) => peer,
-        Err(err) => {
-            drv_os::say!("drv-fido: invalid vault peer header: {err}");
-            return;
+    loop {
+        match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((
+                ControlMsg::Attach {
+                    peer,
+                    app,
+                    role,
+                    caps,
+                },
+                mut fds,
+            ))) => {
+                if role != "fido" {
+                    drv_os::say!("drv-fido: ignoring attach for peer={peer:?} role={role:?}");
+                    continue;
+                }
+                if peer.is_empty() || app.is_empty() {
+                    drv_os::say!("drv-fido: ignoring attach with empty peer or app");
+                    continue;
+                }
+                if caps.fido_origins.is_empty() {
+                    drv_os::say!("drv-fido: refused {peer} ({app}): empty fido_origins");
+                    continue;
+                }
+                if fds.len() != 1 {
+                    drv_os::say!(
+                        "drv-fido: attach for peer={peer:?} expected 1 fd, got {}",
+                        fds.len()
+                    );
+                    continue;
+                }
+                let server_cap_fd = fds.remove(0);
+                let uid = caps.uid.unwrap_or(0);
+                let policy = Arc::new(AppPolicy {
+                    name: app.clone(),
+                    fido: caps.fido_origins,
+                    ..AppPolicy::unknown()
+                });
+                if let Some(old) = peers.remove(&peer) {
+                    let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                }
+                if let Ok(dup) = server_cap_fd.try_clone() {
+                    peers.insert(peer.clone(), dup);
+                }
+                let (one, runtime, shell, psl) =
+                    (one.clone(), runtime.clone(), shell.clone(), psl.clone());
+                std::thread::spawn(move || {
+                    loop {
+                        match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                            Ok(Some(sock)) => {
+                                let (policy, one, runtime, shell, psl) = (
+                                    policy.clone(),
+                                    one.clone(),
+                                    runtime.clone(),
+                                    shell.clone(),
+                                    psl.clone(),
+                                );
+                                std::thread::spawn(move || {
+                                    handle_connection(
+                                        sock,
+                                        uid,
+                                        &policy,
+                                        &one,
+                                        &runtime,
+                                        &shell,
+                                        psl.as_deref(),
+                                    );
+                                });
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                drv_os::say!("drv-fido: accept_cap for {peer} ({app}): {err}");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
+                if role.as_deref().is_none_or(|r| r == "fido") {
+                    if let Some(fd) = peers.remove(&peer) {
+                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drv_os::say!("drv-fido: DRV_CTL_FD: {err}");
+                break;
+            }
         }
-    };
-    handle_connection(sock, uid, &policy, one, runtime, shell, psl);
+    }
+    for (_, fd) in peers {
+        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+    }
+    Ok(())
 }
 
 fn handle_connection(
@@ -549,14 +626,14 @@ async fn prompt(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
 
     use drv_policy::AppPolicy;
+    use drv_policy::cap::{self, ControlMsg, PeerCaps, SockKind};
 
     use super::{
-        Mutex, OwnedFd, Reply, Request, Shell, allowed, handle_vault_connection, hung_up,
-        relying_party, seq,
+        OwnedFd, Reply, Request, Shell, allowed, hung_up, relying_party, seq, serve_cap,
     };
 
     #[test]
@@ -610,15 +687,10 @@ mod tests {
     }
 
     #[test]
-    fn vault_unix_listen_reads_header_and_enforces_fido_origins_over_stream() {
-        let dir = std::env::temp_dir().join(format!("drv-fido-vault-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("fido.sock");
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let (shell_client_fd, shell_server_fd) = seq::stream_pair().unwrap();
+    fn ctl_attach_enforces_fido_origins_over_cap_seqpacket() {
+        let (ask_srv_cap, ask_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
         let shell_server = std::thread::spawn(move || {
+            let shell_server_fd = cap::accept_cap(ask_srv_cap.as_raw_fd()).unwrap().unwrap();
             let (hello, _) = seq::recv::<drv_shell::ask::Request>(&shell_server_fd).unwrap();
             assert!(matches!(hello, drv_shell::ask::Request::Hello { .. }));
             seq::send(
@@ -631,26 +703,52 @@ mod tests {
             .unwrap();
             shell_server_fd
         });
+        let shell_client_fd =
+            cap::connect_cap(ask_cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
         let shell = Shell::start(shell_client_fd, "drv-fido-test").unwrap();
         std::mem::forget(shell_server.join().unwrap());
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let one = Mutex::new(());
-
+        let (drv_ctl, fido_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            handle_vault_connection(OwnedFd::from(stream), &one, &rt, &shell, None);
+            serve_cap(fido_ctl, shell, None).unwrap();
         });
 
-        let mut client = UnixStream::connect(&sock_path).unwrap();
-        client
-            .write_all(
-                b"{\"uid\":100103,\"app\":\"browser\",\"agent\":false,\"fido\":[\"https://allowed.example\"]}\n",
-            )
-            .unwrap();
+        // 1) Empty fido_origins is refused (server drops server_cap_fd immediately).
+        let (empty_srv_cap, empty_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "notes-1".to_owned(),
+                app: "notes".to_owned(),
+                role: "fido".to_owned(),
+                caps: PeerCaps::default(),
+            },
+            &[empty_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(empty_srv_cap);
+
+        // 2) Allowed peer speaks drv_fido::wire directly over connect_cap(Seqpacket) with
+        //    zero JSON peer header.
+        let (ok_srv_cap, ok_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "browser-1".to_owned(),
+                app: "browser".to_owned(),
+                role: "fido".to_owned(),
+                caps: PeerCaps {
+                    fido_origins: vec!["https://allowed.example".to_owned()],
+                    uid: Some(100103),
+                    ..Default::default()
+                },
+            },
+            &[ok_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(ok_srv_cap);
+
+        let client = cap::connect_cap(ok_cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
         seq::send(
             &client,
             &Request::Get {
@@ -673,7 +771,11 @@ mod tests {
             other => panic!("expected Reply::Failed, got {other:?}"),
         }
 
+        // Empty-origins peer was refused when attached.
+        assert!(cap::connect_cap(empty_cli_cap.as_raw_fd(), SockKind::Seqpacket).is_err());
+
+        drop(ok_cli_cap);
+        drop(drv_ctl);
         server.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

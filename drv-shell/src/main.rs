@@ -1,31 +1,28 @@
-//! The shell, a supervisor service: everything the desktop draws that is not an app's
-//! window, on one Wayland connection (fd `wayland`, a layer-shell and session-lock client).
+//! The shell, a Ring 0 `drv` capability service: everything the desktop draws that is not an
+//! app's window, on one Wayland connection (a layer-shell and session-lock client).
 //!
-//! The lock screen: draws and takes the PIN, drv-authd (fd `auth`) verifies it and tells the
-//! compositor; the compositor alone decides when the session is locked, and a dead shell
-//! leaves it locked and black. The app menu: the compositor pokes fd `poke` on
-//! `show-launcher`, and the pick is launched via `drv-vmd` (`--vmd-sock` / `DRV2_VMD_SOCK`).
-//! The person's prompts: drv-cast (fd `cast`), and `sys-vault`'s drv-agent / drv-fido
-//! (`agent-ask` / `fido-ask` stream listeners) ask over `drv_shell::ask`; the shell shows
-//! what it is told, one dialog at a time, none while locked. Notifications: apps connect to
-//! fd `listener` (`drv_shell::notify`), each keyed on its uid and `drv-vmd`'s word for it;
-//! the text is shown under the app's name.
+//! The lock screen: draws and takes the PIN, drv-authd verifies it and tells the compositor;
+//! the compositor alone decides when the session is locked, and a dead shell leaves it locked
+//! and black. The app menu: the compositor pokes fd `poke` on `show-launcher`, and the pick is
+//! launched via `DRV_CAP_LAUNCHER_FD` (or optional `--vmd-sock` / `DRV2_VMD_SOCK` fallback).
+//! Prompts (`agent-ask`, `fido-ask`, `cast-ask`) and app notifications (`notify`) arrive via
+//! `DRV_CTL_FD` (`ControlMsg::Attach` + `SCM_RIGHTS` capability FDs) with zero filesystem door
+//! sockets and zero `SO_PEERCRED` checks.
 
 mod vmd;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Read as _};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use drv_os::fds::Kind;
+use drv_policy::cap::{self, ControlMsg, SockKind};
 use drv_policy::clip;
 use drv_policy::seq;
 use drv_shell::ask::{self, Choice, Request, Response};
@@ -231,7 +228,6 @@ struct Conn {
 
 struct Note {
     id: u32,
-    uid: u32,
     app: String,
     summary: String,
     body: String,
@@ -253,7 +249,7 @@ struct App {
     layer_shell: LayerShell,
     lock: Lock,
     menu: Menu,
-    cast: OwnedFd,
+    cast: Option<OwnedFd>,
     ask_conns: HashMap<u64, OwnedFd>,
     queue: VecDeque<Pending>,
     dialog: Option<Dialog>,
@@ -269,7 +265,7 @@ impl App {
 
     fn peer_fd(&self, peer: AskPeer) -> Option<&OwnedFd> {
         match peer {
-            AskPeer::Cast => Some(&self.cast),
+            AskPeer::Cast => self.cast.as_ref(),
             AskPeer::Conn { conn, .. } => self.ask_conns.get(&conn),
         }
     }
@@ -771,7 +767,12 @@ impl App {
                 drv_os::say!("drv-shell: {app} (uid {uid}) notifies: {summary:?}");
                 let until = Instant::now() + NOTE_TTL;
                 let existing = (replaces != 0)
-                    .then(|| self.notes.list.iter_mut().find(|n| n.id == replaces && n.uid == uid))
+                    .then(|| {
+                        self.notes
+                            .list
+                            .iter_mut()
+                            .find(|n| n.id == replaces && n.app == app)
+                    })
                     .flatten();
                 let id = match existing {
                     Some(n) => {
@@ -783,7 +784,7 @@ impl App {
                     None => {
                         let id = self.notes.next_id;
                         self.notes.next_id = self.notes.next_id.wrapping_add(1).max(1);
-                        self.notes.list.push(Note { id, uid, app, summary, body, until });
+                        self.notes.list.push(Note { id, app, summary, body, until });
                         id
                     }
                 };
@@ -794,8 +795,8 @@ impl App {
             }
             Event::Close { conn, id } => {
                 let Some(c) = self.notes.conns.get(&conn) else { return };
-                let uid = c.uid;
-                self.notes.list.retain(|n| !(n.id == id && n.uid == uid));
+                let app = c.app.clone();
+                self.notes.list.retain(|n| !(n.id == id && n.app == app));
                 self.show_notes(qh);
             }
         }
@@ -1130,65 +1131,25 @@ fn notify_conn(tx: Sender<Event>, sock: OwnedFd, uid: u32, app: String) {
     let _ = tx.send(Event::Gone { conn });
 }
 
-fn serve_notify_vmd(vmd: VmdClient, listener: UnixListener, tx: Sender<Event>) -> io::Result<()> {
-    loop {
-        let (stream, _) = listener.accept()?;
-        let uid = match rustix::net::sockopt::socket_peercred(&stream) {
-            Ok(cred) => cred.uid.as_raw(),
-            Err(err) => {
-                drv_os::say!("drv-shell: no peer credentials: {err}");
-                continue;
-            }
-        };
-        let app = match vmd.resolve_uid(uid) {
-            Ok(Some(name)) => name,
-            Ok(None) => format!("uid-{uid}"),
-            Err(err) => {
-                drv_os::say!("drv-shell: drv-vmd lookup for uid {uid}: {err}");
-                format!("uid-{uid}")
-            }
-        };
-        let tx = tx.clone();
-        std::thread::spawn(move || notify_conn(tx, OwnedFd::from(stream), uid, app));
-    }
-}
-
-const ENV_AGENT_ASK_SOCK: &str = "DRV2_AGENT_ASK_SOCK";
-const ENV_FIDO_ASK_SOCK: &str = "DRV2_FIDO_ASK_SOCK";
-
 #[derive(Debug, PartialEq, Eq)]
 struct ShellArgs {
     vmd_sock: PathBuf,
-    agent_ask_sock: Option<PathBuf>,
-    fido_ask_sock: Option<PathBuf>,
 }
 
-fn parse_shell_args<I>(
-    args: I,
-    env_vmd: Option<OsString>,
-    env_agent_ask: Option<OsString>,
-    env_fido_ask: Option<OsString>,
-) -> Result<ShellArgs, String>
+fn parse_shell_args<I>(args: I, env_vmd: Option<OsString>) -> Result<ShellArgs, String>
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut cli_vmd: Option<PathBuf> = None;
-    let mut cli_agent_ask: Option<PathBuf> = None;
-    let mut cli_fido_ask: Option<PathBuf> = None;
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
-        let take_val = |flag: &str, iter: &mut std::iter::Skip<I::IntoIter>| -> Result<PathBuf, String> {
-            iter.next()
+        if arg == "--vmd-sock" {
+            let val = iter
+                .next()
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-                .ok_or_else(|| format!("{flag} requires a socket path"))
-        };
-        if arg == "--vmd-sock" {
-            cli_vmd = Some(take_val("--vmd-sock", &mut iter)?);
-        } else if arg == "--agent-ask-sock" {
-            cli_agent_ask = Some(take_val("--agent-ask-sock", &mut iter)?);
-        } else if arg == "--fido-ask-sock" {
-            cli_fido_ask = Some(take_val("--fido-ask-sock", &mut iter)?);
+                .ok_or_else(|| "--vmd-sock requires a socket path".to_owned())?;
+            cli_vmd = Some(val);
         } else if let Some(s) = arg.to_str()
             && let Some(val) = s.strip_prefix("--vmd-sock=")
         {
@@ -1196,20 +1157,6 @@ where
                 return Err("--vmd-sock requires a socket path".to_owned());
             }
             cli_vmd = Some(PathBuf::from(val));
-        } else if let Some(s) = arg.to_str()
-            && let Some(val) = s.strip_prefix("--agent-ask-sock=")
-        {
-            if val.is_empty() {
-                return Err("--agent-ask-sock requires a socket path".to_owned());
-            }
-            cli_agent_ask = Some(PathBuf::from(val));
-        } else if let Some(s) = arg.to_str()
-            && let Some(val) = s.strip_prefix("--fido-ask-sock=")
-        {
-            if val.is_empty() {
-                return Err("--fido-ask-sock requires a socket path".to_owned());
-            }
-            cli_fido_ask = Some(PathBuf::from(val));
         } else {
             return Err(format!("unknown argument {arg:?}"));
         }
@@ -1219,107 +1166,218 @@ where
         vmd_sock: cli_vmd
             .or_else(|| non_empty(env_vmd))
             .unwrap_or_else(|| PathBuf::from(vmd::DEFAULT_VMD_SOCK)),
-        agent_ask_sock: cli_agent_ask.or_else(|| non_empty(env_agent_ask)),
-        fido_ask_sock: cli_fido_ask.or_else(|| non_empty(env_fido_ask)),
     })
-}
-
-#[cfg(test)]
-fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<PathBuf, String>
-where
-    I: IntoIterator<Item = OsString>,
-{
-    parse_shell_args(args, env_val, None, None).map(|a| a.vmd_sock)
-}
-
-fn bind_ask_listener(path: &Path) -> Result<UnixListener, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let _ = fs::remove_file(path);
-    let listener =
-        UnixListener::bind(path).map_err(|e| format!("listen on {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    Ok(listener)
 }
 
 static NEXT_ASK_CONN: AtomicU64 = AtomicU64::new(1);
 
-fn serve_ask_listener(wire: Wire, listener: UnixListener, tx: Sender<AskEvent>) {
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(err) => {
-                drv_os::say!("drv-shell: {} ask accept: {err}", wire.name());
-                continue;
-            }
-        };
-        let sock = OwnedFd::from(stream);
-        let out = match sock.try_clone() {
-            Ok(out) => out,
-            Err(err) => {
-                drv_os::say!("drv-shell: {} ask dup: {err}", wire.name());
-                continue;
-            }
-        };
-        let conn = NEXT_ASK_CONN.fetch_add(1, Ordering::Relaxed);
-        let peer = AskPeer::Conn { wire, conn };
-        if tx.send(AskEvent::New { conn, out }).is_err() {
+fn attach_ask_conn(wire: Wire, sock: OwnedFd, tx: &Sender<AskEvent>) {
+    let out = match sock.try_clone() {
+        Ok(out) => out,
+        Err(err) => {
+            drv_os::say!("drv-shell: {} ask dup: {err}", wire.name());
             return;
         }
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            loop {
-                match seq::recv::<Request>(&sock) {
-                    Ok((req, _)) => {
-                        if tx.send(AskEvent::Request { peer, req }).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        if err.kind() != io::ErrorKind::UnexpectedEof {
-                            drv_os::say!("drv-shell: {} ask: {err}", wire.name());
-                        }
+    };
+    let conn = NEXT_ASK_CONN.fetch_add(1, Ordering::Relaxed);
+    let peer = AskPeer::Conn { wire, conn };
+    if tx.send(AskEvent::New { conn, out }).is_err() {
+        return;
+    }
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        loop {
+            match seq::recv::<Request>(&sock) {
+                Ok((req, _)) => {
+                    if tx.send(AskEvent::Request { peer, req }).is_err() {
                         break;
                     }
                 }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::UnexpectedEof {
+                        drv_os::say!("drv-shell: {} ask: {err}", wire.name());
+                    }
+                    break;
+                }
             }
-            let _ = tx.send(AskEvent::Gone { peer, conn });
-        });
+        }
+        let _ = tx.send(AskEvent::Gone { peer, conn });
+    });
+}
+
+fn ask_wire_for_role(role: &str, app: &str) -> Option<Wire> {
+    match role {
+        "agent-ask" => Some(Wire::Agent),
+        "fido-ask" => Some(Wire::Fido),
+        "cast-ask" => Some(Wire::Cast),
+        "ask" => match app {
+            "agent" | "drv-agent" => Some(Wire::Agent),
+            "fido" | "drv-fido" => Some(Wire::Fido),
+            _ => Some(Wire::Cast),
+        },
+        _ => None,
     }
 }
 
+/// Control loop on `DRV_CTL_FD`: accepts `ControlMsg::Attach` for `"notify"`, `"agent-ask"`,
+/// `"fido-ask"`, `"cast-ask"`, and `"ask"` capability FDs, and cleans up on `Detach` / EOF.
+fn serve_ctl(ctl_fd: OwnedFd, notify_tx: Sender<Event>, ask_tx: Sender<AskEvent>) {
+    let mut peers: HashMap<(String, String), OwnedFd> = HashMap::new();
+    loop {
+        match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
+                if peer.is_empty() || app.is_empty() {
+                    drv_os::say!("drv-shell: ignoring attach with empty peer or app");
+                    continue;
+                }
+                if fds.len() != 1 {
+                    drv_os::say!(
+                        "drv-shell: attach for peer={peer:?} role={role:?} expected 1 fd, got {}",
+                        fds.len()
+                    );
+                    continue;
+                }
+                if role == "notify" {
+                    let server_cap_fd = fds.remove(0);
+                    let uid = caps.uid.unwrap_or(0);
+                    let key = (peer.clone(), role.clone());
+                    if let Some(old) = peers.remove(&key) {
+                        let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                    }
+                    if let Ok(dup) = server_cap_fd.try_clone() {
+                        peers.insert(key, dup);
+                    }
+                    let tx = notify_tx.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                                Ok(Some(sock)) => {
+                                    let tx = tx.clone();
+                                    let app = app.clone();
+                                    std::thread::spawn(move || notify_conn(tx, sock, uid, app));
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    drv_os::say!(
+                                        "drv-shell: notify accept_cap for {peer} ({app}): {err}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                } else if let Some(wire) = ask_wire_for_role(&role, &app) {
+                    let server_cap_fd = fds.remove(0);
+                    let key = (peer.clone(), role.clone());
+                    if let Some(old) = peers.remove(&key) {
+                        let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                    }
+                    if let Ok(dup) = server_cap_fd.try_clone() {
+                        peers.insert(key, dup);
+                    }
+                    let tx = ask_tx.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                                Ok(Some(sock)) => attach_ask_conn(wire, sock, &tx),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    drv_os::say!(
+                                        "drv-shell: {} ask accept_cap for {peer}: {err}",
+                                        wire.name()
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    drv_os::say!(
+                        "drv-shell: ignoring attach for peer={peer:?} app={app:?} role={role:?}"
+                    );
+                }
+            }
+            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
+                let matching: Vec<(String, String)> = peers
+                    .keys()
+                    .filter(|(p, r)| p == &peer && role.as_deref().is_none_or(|want| r == want))
+                    .cloned()
+                    .collect();
+                for key in matching {
+                    if let Some(fd) = peers.remove(&key) {
+                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drv_os::say!("drv-shell: DRV_CTL_FD: {err}");
+                break;
+            }
+        }
+    }
+    for (_, fd) in peers {
+        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
+    }
+}
+
+fn take_wayland_fd(fds: &mut drv_os::fds::Fds) -> Result<OwnedFd, String> {
+    if fds.has("wayland") {
+        return fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string());
+    }
+    if let Some(wl_cap) = cap::inherited_fd("DRV_CAP_WAYLAND_FD").map_err(|e| e.to_string())? {
+        return cap::connect_cap(wl_cap.as_raw_fd(), SockKind::Stream)
+            .map_err(|e| format!("DRV_CAP_WAYLAND_FD: {e}"));
+    }
+    if let Some(wl) = cap::inherited_fd("WAYLAND_SOCKET").map_err(|e| e.to_string())? {
+        return Ok(wl);
+    }
+    Err("no Wayland socket (expected LISTEN_FDS 'wayland', DRV_CAP_WAYLAND_FD, or WAYLAND_SOCKET)".to_owned())
+}
+
+fn take_auth_fd(fds: &mut drv_os::fds::Fds) -> Result<OwnedFd, String> {
+    if fds.has("auth") {
+        return fds.socket("auth", Kind::SeqPacket).map_err(|e| e.to_string());
+    }
+    if let Some(auth_cap) = cap::inherited_fd("DRV_CAP_AUTH_FD").map_err(|e| e.to_string())? {
+        return cap::connect_cap(auth_cap.as_raw_fd(), SockKind::Seqpacket)
+            .map_err(|e| format!("DRV_CAP_AUTH_FD: {e}"));
+    }
+    Err("no auth socket (expected LISTEN_FDS 'auth' or DRV_CAP_AUTH_FD)".to_owned())
+}
+
+fn take_ctl_fd(fds: &mut drv_os::fds::Fds) -> Result<OwnedFd, String> {
+    if let Some(ctl) = cap::inherited_fd("DRV_CTL_FD").map_err(|e| e.to_string())? {
+        return Ok(ctl);
+    }
+    if fds.has("ctl") {
+        return fds.socket("ctl", Kind::SeqPacket).map_err(|e| e.to_string());
+    }
+    Err("no control FD (expected DRV_CTL_FD or LISTEN_FDS 'ctl')".to_owned())
+}
+
 fn run() -> Result<(), String> {
-    let cli = parse_shell_args(
-        std::env::args_os(),
-        std::env::var_os(vmd::ENV_VMD_SOCK),
-        std::env::var_os(ENV_AGENT_ASK_SOCK),
-        std::env::var_os(ENV_FIDO_ASK_SOCK),
-    )?;
+    let cli = parse_shell_args(std::env::args_os(), std::env::var_os(vmd::ENV_VMD_SOCK))?;
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
-    let wayland = fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string())?;
-    let auth = fds.socket("auth", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let poke = fds.socket("poke", Kind::Stream).map_err(|e| e.to_string())?;
-    let cast = fds.socket("cast", Kind::SeqPacket).map_err(|e| e.to_string())?;
+    let wayland = take_wayland_fd(&mut fds)?;
+    let auth = take_auth_fd(&mut fds)?;
+    let poke = if fds.has("poke") {
+        Some(fds.socket("poke", Kind::Stream).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let cast = if fds.has("cast") {
+        Some(fds.socket("cast", Kind::SeqPacket).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let ctl_fd = take_ctl_fd(&mut fds)?;
 
-    let mut ask_listeners: Vec<(Wire, UnixListener)> = Vec::new();
-    if fds.has("agent-ask") {
-        let l = fds.listener_any("agent-ask").map_err(|e| e.to_string())?;
-        ask_listeners.push((Wire::Agent, l));
-    } else if let Some(path) = &cli.agent_ask_sock {
-        ask_listeners.push((Wire::Agent, bind_ask_listener(path)?));
-    }
-
-    if fds.has("fido-ask") {
-        let l = fds.listener_any("fido-ask").map_err(|e| e.to_string())?;
-        ask_listeners.push((Wire::Fido, l));
-    } else if let Some(path) = &cli.fido_ask_sock {
-        ask_listeners.push((Wire::Fido, bind_ask_listener(path)?));
-    }
-
-    let listener = fds.listener_any("listener").map_err(|e| e.to_string())?;
-    let vmd = VmdClient::new(cli.vmd_sock);
+    let vmd = match cap::inherited_fd(vmd::ENV_CAP_LAUNCHER_FD).map_err(|e| e.to_string())? {
+        Some(launcher_cap) => VmdClient::from_cap(launcher_cap),
+        None => VmdClient::new(cli.vmd_sock),
+    };
+    let launcher_uses_unix_path = vmd.uses_unix_path();
 
     let drv_ui::Session {
         globals,
@@ -1329,7 +1387,10 @@ fn run() -> Result<(), String> {
     } = drv_ui::session::<App>(wayland)?;
     let ui = drv_ui::ui!(&globals, &qh)?;
     let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell: {e}"))?;
-    let cast_out = cast.try_clone().map_err(|e| format!("dup: {e}"))?;
+    let cast_out = cast
+        .as_ref()
+        .map(|fd| fd.try_clone().map_err(|e| format!("dup: {e}")))
+        .transpose()?;
     let mut app = App {
         lock: Lock {
             state: SessionLockState::new(&globals, &qh),
@@ -1346,7 +1407,7 @@ fn run() -> Result<(), String> {
         menu: Menu {
             layer: None,
             size: (0, 0),
-            vmd: vmd.clone(),
+            vmd,
             apps: Vec::new(),
             filter: String::new(),
             selected: 0,
@@ -1366,61 +1427,62 @@ fn run() -> Result<(), String> {
     app.relock(&qh);
 
     // Each byte from the compositor is one `show-launcher`; a hangup is the compositor gone.
-    let poke_qh = qh.clone();
-    event_loop
-        .handle()
-        .insert_source(
-            Generic::new(UnixStream::from(poke), Interest::READ, Mode::Level),
-            move |_, sock, app: &mut App| {
-                let mut buf = [0u8; 64];
-                let mut sock: &UnixStream = sock;
-                match sock.read(&mut buf) {
-                    Ok(0) => Err(io::Error::other("the compositor hung up")),
-                    Ok(_) => {
-                        app.show_menu(&poke_qh);
-                        Ok(PostAction::Continue)
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(PostAction::Continue),
-                    Err(err) => Err(err),
-                }
-            },
-        )
-        .map_err(|e| format!("event loop: {e}"))?;
-    let cast_qh = qh.clone();
-    event_loop
-        .handle()
-        .insert_source(
-            Generic::new(cast, Interest::READ, Mode::Level),
-            move |_, sock, app: &mut App| match seq::recv::<Request>(&*sock) {
-                Ok((req, _)) => {
-                    app.on_ask(&cast_qh, AskPeer::Cast, req);
-                    Ok(PostAction::Continue)
-                }
-                Err(err) => Err(io::Error::other(format!("{}: {err}", Wire::Cast.name()))),
-            },
-        )
-        .map_err(|e| format!("event loop: {e}"))?;
-    if !ask_listeners.is_empty() {
-        let (ask_tx, ask_rx) = channel::channel::<AskEvent>();
-        let ask_qh = qh.clone();
+    if let Some(poke) = poke {
+        let poke_qh = qh.clone();
         event_loop
             .handle()
-            .insert_source(ask_rx, move |ev, _, app: &mut App| {
-                if let channel::Event::Msg(ev) = ev {
-                    app.on_ask_event(&ask_qh, ev);
-                }
-            })
+            .insert_source(
+                Generic::new(UnixStream::from(poke), Interest::READ, Mode::Level),
+                move |_, sock, app: &mut App| {
+                    let mut buf = [0u8; 64];
+                    let mut sock: &UnixStream = sock;
+                    match sock.read(&mut buf) {
+                        Ok(0) => Err(io::Error::other("the compositor hung up")),
+                        Ok(_) => {
+                            app.show_menu(&poke_qh);
+                            Ok(PostAction::Continue)
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            Ok(PostAction::Continue)
+                        }
+                        Err(err) => Err(err),
+                    }
+                },
+            )
             .map_err(|e| format!("event loop: {e}"))?;
-        for (wire, ask_listener) in ask_listeners {
-            let ask_tx = ask_tx.clone();
-            std::thread::spawn(move || serve_ask_listener(wire, ask_listener, ask_tx));
-        }
     }
-    let (tx, rx) = channel::channel::<Event>();
+    if let Some(cast) = cast {
+        let cast_qh = qh.clone();
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(cast, Interest::READ, Mode::Level),
+                move |_, sock, app: &mut App| match seq::recv::<Request>(&*sock) {
+                    Ok((req, _)) => {
+                        app.on_ask(&cast_qh, AskPeer::Cast, req);
+                        Ok(PostAction::Continue)
+                    }
+                    Err(err) => Err(io::Error::other(format!("{}: {err}", Wire::Cast.name()))),
+                },
+            )
+            .map_err(|e| format!("event loop: {e}"))?;
+    }
+    let (ask_tx, ask_rx) = channel::channel::<AskEvent>();
+    let ask_qh = qh.clone();
+    event_loop
+        .handle()
+        .insert_source(ask_rx, move |ev, _, app: &mut App| {
+            if let channel::Event::Msg(ev) = ev {
+                app.on_ask_event(&ask_qh, ev);
+            }
+        })
+        .map_err(|e| format!("event loop: {e}"))?;
+
+    let (notify_tx, notify_rx) = channel::channel::<Event>();
     let notes_qh = qh.clone();
     event_loop
         .handle()
-        .insert_source(rx, move |ev, _, app: &mut App| {
+        .insert_source(notify_rx, move |ev, _, app: &mut App| {
             if let channel::Event::Msg(ev) = ev {
                 app.on_notify(&notes_qh, ev);
             }
@@ -1436,22 +1498,24 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("timer: {e}"))?;
 
     std::thread::spawn(move || {
-        let err = serve_notify_vmd(vmd, listener, tx);
-        drv_os::say!("drv-shell: the notification socket: {err:?}");
+        serve_ctl(ctl_fd, notify_tx, ask_tx);
+        drv_os::say!("drv-shell: DRV_CTL_FD closed; exiting");
         process::exit(1);
     });
 
     drv_ui::warm_fonts();
     drv_ui::seal_with("drv-shell", |allow| {
-        // The apps' connections come in, and drv-vmd is asked who they are.
-        allow.accept();
-        allow.socket(rustix::net::AddressFamily::UNIX.as_raw() as _)?;
-        allow.connect_unix().map(|_| ())
+        // Capability connect (`DRV_CAP_LAUNCHER_FD`) uses socketpair(AF_UNIX).
+        allow.socketpair(rustix::net::AddressFamily::UNIX.as_raw() as _)?;
+        if launcher_uses_unix_path {
+            allow.connect_unix()?;
+        }
+        Ok(())
     })?;
 
     loop {
         if let Err(err) = event_loop.dispatch(None, &mut app) {
-            // The compositor went away; the supervisor restarts the whole set, us included.
+            // The compositor went away; Ring 0 drv restarts the set.
             return Err(format!("event loop: {err}"));
         }
     }
@@ -1467,6 +1531,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drv_policy::cap::PeerCaps;
+
+    fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<PathBuf, String>
+    where
+        I: IntoIterator<Item = OsString>,
+    {
+        parse_shell_args(args, env_val).map(|a| a.vmd_sock)
+    }
 
     #[test]
     fn parse_vmd_sock_prefers_cli_over_env_and_defaults() {
@@ -1500,31 +1572,135 @@ mod tests {
             PathBuf::from("/tmp/eq.sock")
         );
         assert!(parse_vmd_sock(args(&["drv-shell", "--vmd-sock"]), None).is_err());
+        assert!(parse_vmd_sock(args(&["drv-shell", "--agent-ask-sock", "/tmp/a"]), None).is_err());
         assert!(parse_vmd_sock(args(&["drv-shell", "--bogus"]), None).is_err());
     }
 
     #[test]
-    fn parse_shell_args_handles_ask_sockets() {
-        let args = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
-        let parsed = parse_shell_args(
-            args(&[
-                "drv-shell",
-                "--vmd-sock",
-                "/run/drv2/vmd.sock",
-                "--agent-ask-sock=/run/drv/agent-ask.sock",
-            ]),
-            None,
-            None,
-            Some(OsString::from("/run/drv/fido-ask.sock")),
+    fn ctl_attach_handles_notify_agent_ask_and_fido_ask() {
+        let (drv_ctl, srv_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let (notify_tx, notify_rx) = channel::channel::<Event>();
+        let (ask_tx, ask_rx) = channel::channel::<AskEvent>();
+
+        let ctl_thread = std::thread::spawn(move || serve_ctl(srv_ctl, notify_tx, ask_tx));
+
+        // 1. Attach notify peer.
+        let (n_srv_cap, n_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "mail-1".to_owned(),
+                app: "mail".to_owned(),
+                role: "notify".to_owned(),
+                caps: PeerCaps {
+                    uid: Some(100105),
+                    ..Default::default()
+                },
+            },
+            &[n_srv_cap.as_raw_fd()],
         )
         .unwrap();
-        assert_eq!(
-            parsed,
-            ShellArgs {
-                vmd_sock: PathBuf::from("/run/drv2/vmd.sock"),
-                agent_ask_sock: Some(PathBuf::from("/run/drv/agent-ask.sock")),
-                fido_ask_sock: Some(PathBuf::from("/run/drv/fido-ask.sock")),
+        drop(n_srv_cap);
+
+        let n_sock = cap::connect_cap(n_cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
+        seq::send(&n_sock, &ToShell::Hello { version: notify::VERSION }, &[]).unwrap();
+        let (n_hello, _) = seq::recv::<FromShell>(&n_sock).unwrap();
+        assert!(matches!(n_hello, FromShell::Hello { version } if version == notify::VERSION));
+        seq::send(
+            &n_sock,
+            &ToShell::Notify {
+                req: 1,
+                replaces: 0,
+                summary: "hi".to_owned(),
+                body: "world".to_owned(),
+            },
+            &[],
+        )
+        .unwrap();
+        drop(n_sock);
+        drop(n_cli_cap);
+
+        // 2. Attach agent-ask and fido-ask peers.
+        let (a_srv_cap, a_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "vault-agent".to_owned(),
+                app: "drv-agent".to_owned(),
+                role: "agent-ask".to_owned(),
+                caps: PeerCaps::default(),
+            },
+            &[a_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(a_srv_cap);
+
+        let (f_srv_cap, f_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "vault-fido".to_owned(),
+                app: "drv-fido".to_owned(),
+                role: "fido-ask".to_owned(),
+                caps: PeerCaps::default(),
+            },
+            &[f_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(f_srv_cap);
+
+        let a_sock = cap::connect_cap(a_cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
+        seq::send(&a_sock, &Request::Hello { version: ask::VERSION }, &[]).unwrap();
+
+        let f_sock = cap::connect_cap(f_cli_cap.as_raw_fd(), SockKind::Seqpacket).unwrap();
+        seq::send(&f_sock, &Request::Hello { version: ask::VERSION }, &[]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_notify_new = false;
+        let mut saw_notify_msg = false;
+        let mut saw_agent_hello = false;
+        let mut saw_fido_hello = false;
+        while !(saw_notify_new && saw_notify_msg && saw_agent_hello && saw_fido_hello) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ctl events: notify=({saw_notify_new},{saw_notify_msg}) ask=({saw_agent_hello},{saw_fido_hello})"
+            );
+            while let Ok(ev) = notify_rx.try_recv() {
+                match ev {
+                    Event::New { app, uid, .. } => {
+                        assert_eq!(app, "mail");
+                        assert_eq!(uid, 100105);
+                        saw_notify_new = true;
+                    }
+                    Event::Notify { summary, body, .. } => {
+                        assert_eq!(summary, "hi");
+                        assert_eq!(body, "world");
+                        saw_notify_msg = true;
+                    }
+                    _ => {}
+                }
             }
-        );
+            while let Ok(ev) = ask_rx.try_recv() {
+                if let AskEvent::Request {
+                    peer: AskPeer::Conn { wire, .. },
+                    req: Request::Hello { .. },
+                } = ev
+                {
+                    match wire {
+                        Wire::Agent => saw_agent_hello = true,
+                        Wire::Fido => saw_fido_hello = true,
+                        Wire::Cast => {}
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        drop(a_sock);
+        drop(a_cli_cap);
+        drop(f_sock);
+        drop(f_cli_cap);
+        drop(drv_ctl);
+        ctl_thread.join().unwrap();
     }
 }

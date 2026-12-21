@@ -228,6 +228,20 @@ impl ReflinkGrants {
             }
         }
     }
+
+    /// Revokes all staged document grants for `app` by removing `<files>/.docs/<app>`.
+    ///
+    /// For `Open` grants this deletes the isolated CoW copies; for `Edit`/`Save` grants this
+    /// unlinks the staged hardlinks while preserving the original files under `<files>`.
+    pub fn revoke_app(&self, app: &str) -> io::Result<()> {
+        validate_app(app)?;
+        let app_dir = self.docs_root().join(app);
+        match fs::remove_dir_all(&app_dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +427,34 @@ mod tests {
                 "expected app name {bad_app:?} to be rejected"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revoke_app_clears_staged_grants_and_preserves_original_files() {
+        let root = temp_files_root("revoke");
+        let open_src = root.join("read.txt");
+        let edit_src = root.join("edit.txt");
+        fs::write(&open_src, b"readonly").unwrap();
+        fs::write(&edit_src, b"editable").unwrap();
+
+        let grants = ReflinkGrants::new(root.clone(), PathBuf::from("/run/drv/doc"));
+        grants
+            .grant("browser", Path::new(""), "read.txt", &Ask::Open)
+            .unwrap();
+        grants
+            .grant("browser", Path::new(""), "edit.txt", &Ask::Edit)
+            .unwrap();
+        assert!(root.join(".docs/browser").exists());
+
+        grants.revoke_app("browser").unwrap();
+        assert!(!root.join(".docs/browser").exists());
+        // Revoking again when already clean is a no-op.
+        grants.revoke_app("browser").unwrap();
+        // Original files remain untouched.
+        assert_eq!(fs::read(&open_src).unwrap(), b"readonly");
+        assert_eq!(fs::read(&edit_src).unwrap(), b"editable");
 
         let _ = fs::remove_dir_all(&root);
     }

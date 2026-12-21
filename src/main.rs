@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::{env, mem};
 
+use anyhow::Context as _;
 use calloop::EventLoop;
 use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
@@ -215,16 +216,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let spawn_sh_at_startup = mem::take(&mut config.spawn_sh_at_startup);
     *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
 
+    let drv_ctl_fd = drv_policy::cap::inherited_fd(niri::drv2::ENV_CTL_FD)
+        .context("invalid DRV_CTL_FD")?;
+    let drv_launcher_cap = drv_policy::cap::inherited_fd(niri::drv2::ENV_CAP_LAUNCHER_FD)
+        .context("invalid DRV_CAP_LAUNCHER_FD")?;
     let drv2_admin_sock = niri::drv2::admin_sock_path(cli.drv2_admin_sock);
     let headless = cli.headless
         || env::var_os("NIRI_HEADLESS")
             .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
     if !niri::wire::init() {
-        if drv2_admin_sock.is_some() || headless {
-            info!("drv2: running without drv-supervisor LISTEN_FDS");
+        if drv_ctl_fd.is_some() || drv2_admin_sock.is_some() || headless {
+            info!("drv2: running without LISTEN_FDS");
         } else {
             error!(
-                "no fds from the supervisor (LISTEN_FDS): the compositor runs under drv-supervisor"
+                "no DRV_CTL_FD or LISTEN_FDS from Ring 0 drv"
             );
             std::process::exit(1);
         }
@@ -274,6 +279,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         headless_backend.add_output(&mut state.niri, 1, (1024, 640));
         // Headless test mode has no drv-authd peer to unlock the session lease.
         state.niri.lease_until = Some(std::time::Duration::MAX);
+    }
+
+    if let Some(launcher_cap) = drv_launcher_cap {
+        state.niri.drv_launcher_cap = Some(std::sync::Arc::new(launcher_cap));
+    }
+
+    if let Some(ctl_fd) = drv_ctl_fd {
+        state.niri.start_drv_ctl(ctl_fd)?;
     }
 
     if let Some(path) = drv2_admin_sock {
