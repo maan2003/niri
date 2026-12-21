@@ -135,13 +135,6 @@ pub fn serve_cap(
                     }
                 });
             }
-            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
-                if role.as_deref().is_none_or(|r| r == "fido") {
-                    if let Some(fd) = peers.remove(&peer) {
-                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
-                    }
-                }
-            }
             Ok(None) => break,
             Err(err) => {
                 drv_os::say!("drv-fido: DRV_CTL_FD: {err}");

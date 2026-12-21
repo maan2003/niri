@@ -226,13 +226,6 @@ impl Door {
                         }
                     });
                 }
-                Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
-                    if role.as_deref().is_none_or(|r| r == "agent") {
-                        if let Some(fd) = peers.remove(&peer) {
-                            let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
-                        }
-                    }
-                }
                 Ok(None) => break,
                 Err(err) => {
                     drv_os::say!("drv-agent: DRV_CTL_FD: {err}");
