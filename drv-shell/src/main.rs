@@ -106,7 +106,7 @@ impl Launcher {
             Launcher::Appd(appd) => appd.apps(),
             Launcher::Vmd(sock) => VmdClient::new(sock.clone())
                 .list_apps()
-                .map(|apps| apps.into_iter().map(|a| a.name).collect()),
+                .map(|apps| apps.into_iter().filter(|a| a.menu).map(|a| a.name).collect()),
         }
     }
 }

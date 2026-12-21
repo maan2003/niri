@@ -23,6 +23,10 @@ enum Request<'a> {
     Spawn { app: &'a str },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// One configured app reported by `drv-vmd`'s `list` op.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct VmdApp {
@@ -30,6 +34,9 @@ pub struct VmdApp {
     /// App UID in drv 2.0 (defaults to 0 if omitted by older daemons).
     #[serde(default)]
     pub uid: u32,
+    /// Whether this app should appear in the launcher menu (defaults to true).
+    #[serde(default = "default_true")]
+    pub menu: bool,
 }
 
 #[derive(Deserialize)]
@@ -195,14 +202,17 @@ mod tests {
                 VmdApp {
                     name: "browser".to_owned(),
                     uid: 100101,
+                    menu: true,
                 },
                 VmdApp {
                     name: "legacy".to_owned(),
                     uid: 0,
+                    menu: true,
                 },
                 VmdApp {
                     name: "terminal".to_owned(),
                     uid: 100102,
+                    menu: true,
                 },
             ]
         );
