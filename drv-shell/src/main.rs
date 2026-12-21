@@ -1505,8 +1505,6 @@ fn run() -> Result<(), String> {
 
     drv_ui::warm_fonts();
     drv_ui::seal_with("drv-shell", |allow| {
-        // Capability connect (`DRV_CAP_LAUNCHER_FD`) uses socketpair(AF_UNIX).
-        allow.socketpair(rustix::net::AddressFamily::UNIX.as_raw() as _)?;
         if launcher_uses_unix_path {
             allow.connect_unix()?;
         }

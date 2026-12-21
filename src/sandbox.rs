@@ -24,7 +24,6 @@ pub fn lockdown() -> anyhow::Result<()> {
     allow.read_files().context("seccomp file rules")?;
     allow.anonymous_files().context("seccomp file rules")?;
     allow.connect_unix().context("seccomp socket rules")?;
-    allow.socketpair(libc::AF_UNIX).context("seccomp socketpair rule")?;
     allow.accept();
     allow.allow(&[libc::SYS_unlinkat]);
     #[cfg(target_arch = "x86_64")]

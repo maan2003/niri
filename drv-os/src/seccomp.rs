@@ -192,6 +192,9 @@ impl Allowlist {
             SYS_statx,
             vec![Cond::new(2, Len::Dword, Op::MaskedEq(empty), empty).map_err(err)?],
         )?;
+        // Every drv 2.0 leaf uses `drv-cap` (`connect_cap` creates an anonymous AF_UNIX
+        // socketpair and passes one end over an inherited capability FD via SCM_RIGHTS).
+        this.socketpair(AF_UNIX)?;
         Ok(this)
     }
 
