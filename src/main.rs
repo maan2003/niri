@@ -223,8 +223,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(connect_policy())
     };
     if !niri::wire::init() {
-        error!("no fds from the supervisor (LISTEN_FDS): the compositor runs under drv-supervisor");
-        std::process::exit(1);
+        if drv2_admin_sock.is_some() {
+            info!("drv2: running without drv-supervisor LISTEN_FDS");
+        } else {
+            error!(
+                "no fds from the supervisor (LISTEN_FDS): the compositor runs under drv-supervisor"
+            );
+            std::process::exit(1);
+        }
     }
 
     store_and_increase_nofile_rlimit();

@@ -7,19 +7,22 @@
 //! fonts are warm.
 
 mod docs;
+mod reflink;
+mod vmd;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use drv_files::wire::{self, FromFiles, Kind as Ask, ToFiles};
 use drv_os::fds::Kind;
 use drv_policy::door::Door;
@@ -36,6 +39,16 @@ use drv_ui::wayland_client::{Connection, QueueHandle};
 use drv_ui::{Align, Client, Painter, Ui};
 
 use docs::{Docs, Grant};
+use reflink::ReflinkGrants;
+use vmd::VmdClient;
+
+const ENV_FILES_MODE: &str = "DRV2_FILES_MODE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FilesMode {
+    Fuse,
+    Reflink,
+}
 
 #[derive(Parser)]
 #[command(name = "drv-files", about = "The file chooser and the documents mount")]
@@ -43,9 +56,17 @@ struct Args {
     /// The person's files: the tree the chooser shows. Ours alone.
     #[arg(long)]
     files: PathBuf,
-    /// Where apps see the documents mount (the supervisor mounted our fd `fuse` there).
+    /// Where apps see the documents mount (the supervisor mounted our fd `fuse` there, or
+    /// drv-vmd mounted `<files>/.docs/<app>` there in `reflink` mode).
     #[arg(long, default_value = "/run/drv/doc")]
     docs: PathBuf,
+    /// Document grant backend: `fuse` (default, drv 1.0) or `reflink` (drv 2.0 zero-FUSE).
+    /// Can also be set via `DRV2_FILES_MODE`.
+    #[arg(long, value_enum)]
+    mode: Option<FilesMode>,
+    /// Path to `drv-vmd`'s Unix socket (or set `DRV2_VMD_SOCK`).
+    #[arg(long)]
+    vmd_sock: Option<PathBuf>,
 }
 
 const WIDTH: u32 = 640;
@@ -125,12 +146,17 @@ impl Dialog {
     }
 }
 
+enum GrantsBackend {
+    Fuse(docs::Shared),
+    Reflink(ReflinkGrants),
+}
+
 struct App {
     ui: Ui,
     layer_shell: LayerShell,
     files: PathBuf,
     docs: PathBuf,
-    grants: docs::Shared,
+    grants: GrantsBackend,
     conns: HashMap<u64, Conn>,
     queue: VecDeque<Pending>,
     dialog: Option<Dialog>,
@@ -284,7 +310,7 @@ impl App {
     /// Opens the file for the app and answers with where the app finds it.
     fn grant(&mut self, qh: &QueueHandle<Self>, name: String) {
         let Some(d) = self.dialog.as_mut() else { return };
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
             d.note = Some("that is not a file name".to_owned());
             self.draw();
             return;
@@ -292,33 +318,53 @@ impl App {
         // Saving makes the file; editing gets the existing one writable.
         let write = d.saving() || d.editing();
         let path = self.files.join(&d.dir).join(&name);
-        let mut options = OpenOptions::new();
-        options.read(true).custom_flags(libc::O_NOFOLLOW);
-        if write {
-            options.write(true);
-        }
-        if d.saving() {
-            options.create(true).mode(0o600);
-        }
-        let file = match options.open(&path).and_then(check_regular) {
-            Ok(file) => file,
-            Err(err) => {
-                d.note = Some(format!("{name}: {err}"));
-                self.draw();
-                return;
-            }
-        };
-        let dir = match File::open(self.files.join(&d.dir)) {
-            Ok(dir) => dir,
-            Err(err) => {
-                d.note = Some(format!("{}: {err}", d.dir.display()));
-                self.draw();
-                return;
-            }
-        };
         let (req, uid, app) = (d.req.req, d.req.uid, d.req.app.clone());
-        let id = self.grants.lock().unwrap().add(Grant { uid, name: name.clone(), file, write, dir });
-        let doc = self.docs.join(id.to_string()).join(&name);
+        let doc = match &self.grants {
+            GrantsBackend::Fuse(grants) => {
+                let mut options = OpenOptions::new();
+                options.read(true).custom_flags(libc::O_NOFOLLOW);
+                if write {
+                    options.write(true);
+                }
+                if d.saving() {
+                    options.create(true).mode(0o600);
+                }
+                let file = match options.open(&path).and_then(check_regular) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        d.note = Some(format!("{name}: {err}"));
+                        self.draw();
+                        return;
+                    }
+                };
+                let dir = match File::open(self.files.join(&d.dir)) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        d.note = Some(format!("{}: {err}", d.dir.display()));
+                        self.draw();
+                        return;
+                    }
+                };
+                let id = grants.lock().unwrap().add(Grant {
+                    uid,
+                    name: name.clone(),
+                    file,
+                    write,
+                    dir,
+                });
+                self.docs.join(id.to_string()).join(&name)
+            }
+            GrantsBackend::Reflink(reflink) => {
+                match reflink.grant(&app, &d.dir, &name, &d.req.kind) {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        d.note = Some(format!("{name}: {err}"));
+                        self.draw();
+                        return;
+                    }
+                }
+            }
+        };
         drv_os::say!(
             "drv-files: {app} (uid {uid}) gets {} as {}{}",
             path.display(),
@@ -545,33 +591,111 @@ fn conn(tx: Sender<Event>, sock: OwnedFd, uid: u32, app: String) {
     let _ = tx.send(Event::Gone { conn });
 }
 
+fn resolve_mode(
+    cli_mode: Option<FilesMode>,
+    env_mode: Option<&str>,
+    has_fuse_fd: bool,
+    has_vmd_sock: bool,
+) -> Result<FilesMode, String> {
+    if let Some(mode) = cli_mode {
+        return Ok(mode);
+    }
+    if let Some(val) = env_mode.filter(|s| !s.is_empty()) {
+        return match val {
+            "fuse" => Ok(FilesMode::Fuse),
+            "reflink" => Ok(FilesMode::Reflink),
+            other => Err(format!(
+                "invalid {ENV_FILES_MODE}={other:?}, expected \"fuse\" or \"reflink\""
+            )),
+        };
+    }
+    if !has_fuse_fd && has_vmd_sock {
+        return Ok(FilesMode::Reflink);
+    }
+    Ok(FilesMode::Fuse)
+}
+
+enum PeerAuth {
+    Appd(Arc<Door>),
+    Vmd(VmdClient),
+}
+
+fn serve_vmd(vmd: VmdClient, listener: UnixListener, tx: Sender<Event>) -> io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept()?;
+        let uid = match rustix::net::sockopt::socket_peercred(&stream) {
+            Ok(cred) => cred.uid.as_raw(),
+            Err(err) => {
+                drv_os::say!("drv-files: no peer credentials: {err}");
+                continue;
+            }
+        };
+        let app = match vmd.resolve_uid(uid) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                drv_os::say!("drv-files: refused unknown uid {uid} (not registered with drv-vmd)");
+                continue;
+            }
+            Err(err) => {
+                drv_os::say!("drv-files: refused uid {uid}: drv-vmd lookup failed: {err}");
+                continue;
+            }
+        };
+        let tx = tx.clone();
+        thread::spawn(move || conn(tx, OwnedFd::from(stream), uid, app));
+    }
+}
+
 fn run() -> Result<(), String> {
     let args = Args::parse();
+    let vmd_sock = args.vmd_sock.or_else(|| {
+        std::env::var_os(vmd::ENV_VMD_SOCK)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let env_mode = std::env::var(ENV_FILES_MODE).ok();
+
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
     let wayland = fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string())?;
-    let fuse = fds.file("fuse").map_err(|e| e.to_string())?;
+    let has_fuse_fd = fds.leftover().contains(&"fuse");
+    let mode = resolve_mode(args.mode, env_mode.as_deref(), has_fuse_fd, vmd_sock.is_some())?;
     let listener = fds.listener_of("listener", Kind::SeqPacket).map_err(|e| e.to_string())?;
 
-    // The mount is up before we are; serving it is its own thread, and losing it ends us.
-    // Served first: anything touching the mount (the forker cloning the doors for an app)
-    // blocks until we answer, and drv-appd, which we wait for next, needs the forker.
-    let grants: docs::Shared = Arc::default();
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let session = fuser::Session::from_fd(
-        Docs::new(grants.clone(), uid),
-        fuse,
-        fuser::SessionACL::All,
-        fuser::Config::default(),
-    )
-    .map_err(|e| format!("the documents mount: {e}"))?;
-    thread::spawn(move || {
-        if let Err(err) = session.run() {
-            drv_os::say!("drv-files: the documents mount: {err}");
+    let grants = match mode {
+        FilesMode::Fuse => {
+            let fuse = fds.file("fuse").map_err(|e| e.to_string())?;
+            // The mount is up before we are; serving it is its own thread, and losing it ends us.
+            // Served first: anything touching the mount (the forker cloning the doors for an app)
+            // blocks until we answer, and drv-appd, which we wait for next, needs the forker.
+            let shared: docs::Shared = Arc::default();
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            let session = fuser::Session::from_fd(
+                Docs::new(shared.clone(), uid),
+                fuse,
+                fuser::SessionACL::All,
+                fuser::Config::default(),
+            )
+            .map_err(|e| format!("the documents mount: {e}"))?;
+            thread::spawn(move || {
+                if let Err(err) = session.run() {
+                    drv_os::say!("drv-files: the documents mount: {err}");
+                }
+                process::exit(1);
+            });
+            GrantsBackend::Fuse(shared)
         }
-        process::exit(1);
-    });
-    let door = Arc::new(Door::open().map_err(|e| format!("drv-appd: {e}"))?);
+        FilesMode::Reflink => {
+            GrantsBackend::Reflink(ReflinkGrants::new(args.files.clone(), args.docs.clone()))
+        }
+    };
+
+    let peer_auth = match vmd_sock {
+        Some(sock) => PeerAuth::Vmd(VmdClient::new(sock)),
+        None => PeerAuth::Appd(Arc::new(
+            Door::open().map_err(|e| format!("drv-appd: {e}"))?,
+        )),
+    };
 
     let drv_ui::Session {
         globals,
@@ -603,9 +727,12 @@ fn run() -> Result<(), String> {
         })
         .map_err(|e| format!("event loop: {e}"))?;
     thread::spawn(move || {
-        let err = door.serve(listener, "drv-files", move |sock, uid, policy| {
-            conn(tx.clone(), sock, uid, policy.name.clone())
-        });
+        let err = match peer_auth {
+            PeerAuth::Appd(door) => door.serve(listener, "drv-files", move |sock, uid, policy| {
+                conn(tx.clone(), sock, uid, policy.name.clone())
+            }),
+            PeerAuth::Vmd(vmd) => serve_vmd(vmd, listener, tx),
+        };
         drv_os::say!("drv-files: the socket: {err:?}");
         process::exit(1);
     });
@@ -613,7 +740,18 @@ fn run() -> Result<(), String> {
     drv_ui::warm_fonts();
     drv_ui::seal_with("drv-files", |allow| {
         allow.write_files()?;
-        // The apps' connections come in, and drv-appd is asked who they are.
+        if mode == FilesMode::Reflink {
+            allow.ioctl(reflink::FICLONE)?;
+            allow.allow(&[
+                libc::SYS_linkat,
+                libc::SYS_copy_file_range,
+                #[cfg(target_arch = "x86_64")]
+                libc::SYS_link,
+                #[cfg(target_arch = "x86_64")]
+                libc::SYS_rmdir,
+            ]);
+        }
+        // The apps' connections come in, and drv-appd or drv-vmd is asked who they are.
         allow.accept();
         allow.socket(rustix::net::AddressFamily::UNIX.as_raw() as _)?;
         allow.connect_unix().map(|_| ())
@@ -630,5 +768,44 @@ fn main() {
     if let Err(err) = run() {
         drv_os::say!("drv-files: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_mode_handles_cli_env_and_auto_fallback() {
+        // Default drv 1.0: fuse.
+        assert_eq!(resolve_mode(None, None, true, false).unwrap(), FilesMode::Fuse);
+        assert_eq!(resolve_mode(None, None, false, false).unwrap(), FilesMode::Fuse);
+
+        // Auto reflink when fuse FD is absent and vmd_sock is configured.
+        assert_eq!(resolve_mode(None, None, false, true).unwrap(), FilesMode::Reflink);
+        // When fuse FD IS present and mode wasn't set, stay in fuse.
+        assert_eq!(resolve_mode(None, None, true, true).unwrap(), FilesMode::Fuse);
+
+        // Explicit --mode fuse overrides auto-fallback.
+        assert_eq!(
+            resolve_mode(Some(FilesMode::Fuse), None, false, true).unwrap(),
+            FilesMode::Fuse
+        );
+        // Explicit --mode reflink wins over env.
+        assert_eq!(
+            resolve_mode(Some(FilesMode::Reflink), Some("fuse"), true, false).unwrap(),
+            FilesMode::Reflink
+        );
+
+        // Env DRV2_FILES_MODE works and rejects invalid values.
+        assert_eq!(
+            resolve_mode(None, Some("reflink"), true, false).unwrap(),
+            FilesMode::Reflink
+        );
+        assert_eq!(
+            resolve_mode(None, Some("fuse"), false, true).unwrap(),
+            FilesMode::Fuse
+        );
+        assert!(resolve_mode(None, Some("bogus"), false, true).is_err());
     }
 }

@@ -10,10 +10,14 @@
 //! locked. Notifications: apps connect to fd `listener` (`drv_shell::notify`), each keyed
 //! on its uid and drv-appd's word for it; the text is shown under the manifest name.
 
+mod vmd;
+
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::io::{self, Read as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +29,7 @@ use drv_policy::seq;
 use drv_policy::{PolicyClient, clip};
 use drv_shell::ask::{self, Choice, Request, Response};
 use drv_shell::notify::{self, FromShell, ToShell};
+use vmd::VmdClient;
 use drv_ui::sctk::reexports::calloop::channel::{self, Sender};
 use drv_ui::sctk::reexports::calloop::generic::Generic;
 use drv_ui::sctk::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -88,11 +93,27 @@ struct LockSurface {
 
 // ---------------------------------------------------------------- the menu
 
+enum Launcher {
+    Appd(PolicyClient),
+    Vmd(PathBuf),
+}
+
+impl Launcher {
+    fn apps(&mut self) -> io::Result<Vec<String>> {
+        match self {
+            Launcher::Appd(appd) => appd.apps(),
+            Launcher::Vmd(sock) => VmdClient::new(sock.clone())
+                .list_apps()
+                .map(|apps| apps.into_iter().map(|a| a.name).collect()),
+        }
+    }
+}
+
 struct Menu {
     /// Up while this is; dropping it takes the surface down.
     layer: Option<LayerSurface>,
     size: (u32, u32),
-    appd: PolicyClient,
+    launcher: Launcher,
     apps: Vec<String>,
     filter: String,
     selected: usize,
@@ -396,10 +417,10 @@ impl App {
         if self.menu.layer.is_some() || self.is_locked() {
             return;
         }
-        self.menu.apps = match self.menu.appd.apps() {
+        self.menu.apps = match self.menu.launcher.apps() {
             Ok(apps) => apps,
             Err(err) => {
-                drv_os::say!("drv-shell: asking drv-appd for the apps: {err}");
+                drv_os::say!("drv-shell: asking for the apps: {err}");
                 return;
             }
         };
@@ -427,9 +448,19 @@ impl App {
         let Some(name) = name else {
             return;
         };
-        match self.menu.appd.launch(name.clone(), None) {
-            Ok(uid) => drv_os::say!("drv-shell: launched {name:?} as uid {uid}"),
-            Err(err) => drv_os::say!("drv-shell: launching {name:?}: {err}"),
+        match &mut self.menu.launcher {
+            Launcher::Appd(appd) => match appd.launch(name.clone(), None) {
+                Ok(uid) => drv_os::say!("drv-shell: launched {name:?} as uid {uid}"),
+                Err(err) => drv_os::say!("drv-shell: launching {name:?}: {err}"),
+            },
+            Launcher::Vmd(sock) => match VmdClient::new(sock.clone()).spawn(&name) {
+                Ok(reply) => drv_os::say!(
+                    "drv-shell: spawned {name:?} via drv-vmd (vm_id={:?}, pid={:?})",
+                    reply.vm_id,
+                    reply.pid
+                ),
+                Err(err) => drv_os::say!("drv-shell: spawning {name:?} via drv-vmd: {err}"),
+            },
         }
     }
 
@@ -1073,19 +1104,84 @@ fn notify_conn(tx: Sender<Event>, sock: OwnedFd, uid: u32, app: String) {
     let _ = tx.send(Event::Gone { conn });
 }
 
+enum NotifyAuth {
+    Appd(Arc<Door>),
+    Vmd(VmdClient),
+}
+
+fn serve_notify_vmd(vmd: VmdClient, listener: UnixListener, tx: Sender<Event>) -> io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept()?;
+        let uid = match rustix::net::sockopt::socket_peercred(&stream) {
+            Ok(cred) => cred.uid.as_raw(),
+            Err(err) => {
+                drv_os::say!("drv-shell: no peer credentials: {err}");
+                continue;
+            }
+        };
+        let app = match vmd.resolve_uid(uid) {
+            Ok(Some(name)) => name,
+            Ok(None) => format!("uid-{uid}"),
+            Err(err) => {
+                drv_os::say!("drv-shell: drv-vmd lookup for uid {uid}: {err}");
+                format!("uid-{uid}")
+            }
+        };
+        let tx = tx.clone();
+        std::thread::spawn(move || notify_conn(tx, OwnedFd::from(stream), uid, app));
+    }
+}
+
+fn parse_vmd_sock<I>(args: I, env_val: Option<OsString>) -> Result<Option<PathBuf>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut cli_sock: Option<PathBuf> = None;
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--vmd-sock" {
+            let val = iter
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "--vmd-sock requires a socket path".to_owned())?;
+            cli_sock = Some(PathBuf::from(val));
+        } else if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--vmd-sock=")
+        {
+            if val.is_empty() {
+                return Err("--vmd-sock requires a socket path".to_owned());
+            }
+            cli_sock = Some(PathBuf::from(val));
+        } else {
+            return Err(format!("unknown argument {arg:?}"));
+        }
+    }
+    Ok(cli_sock.or_else(|| env_val.filter(|v| !v.is_empty()).map(PathBuf::from)))
+}
+
 fn run() -> Result<(), String> {
+    let vmd_sock = parse_vmd_sock(std::env::args_os(), std::env::var_os(vmd::ENV_VMD_SOCK))?;
     let mut fds = drv_os::fds::take().map_err(|e| format!("fds from the supervisor: {e}"))?;
     let wayland = fds.socket("wayland", Kind::Stream).map_err(|e| e.to_string())?;
     let auth = fds.socket("auth", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let appd = fds.socket("appd", Kind::Stream).map_err(|e| e.to_string())?;
     let poke = fds.socket("poke", Kind::Stream).map_err(|e| e.to_string())?;
     let cast = fds.socket("cast", Kind::SeqPacket).map_err(|e| e.to_string())?;
     let agent = fds.socket("agent", Kind::SeqPacket).map_err(|e| e.to_string())?;
     let fido = fds.socket("fido", Kind::SeqPacket).map_err(|e| e.to_string())?;
     let listener = fds.listener_of("listener", Kind::SeqPacket).map_err(|e| e.to_string())?;
-    let appd = PolicyClient::from_stream(UnixStream::from(appd))
-        .map_err(|e| format!("the launch channel: {e}"))?;
-    let door = Arc::new(Door::open().map_err(|e| format!("drv-appd: {e}"))?);
+    let (launcher, notify_auth) = match vmd_sock {
+        Some(sock) => (
+            Launcher::Vmd(sock.clone()),
+            NotifyAuth::Vmd(VmdClient::new(sock)),
+        ),
+        None => {
+            let appd = fds.socket("appd", Kind::Stream).map_err(|e| e.to_string())?;
+            let appd = PolicyClient::from_stream(UnixStream::from(appd))
+                .map_err(|e| format!("the launch channel: {e}"))?;
+            let door = Arc::new(Door::open().map_err(|e| format!("drv-appd: {e}"))?);
+            (Launcher::Appd(appd), NotifyAuth::Appd(door))
+        }
+    };
 
     let drv_ui::Session {
         globals,
@@ -1114,7 +1210,7 @@ fn run() -> Result<(), String> {
         menu: Menu {
             layer: None,
             size: (0, 0),
-            appd,
+            launcher,
             apps: Vec::new(),
             filter: String::new(),
             selected: 0,
@@ -1191,9 +1287,12 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("timer: {e}"))?;
 
     std::thread::spawn(move || {
-        let err = door.serve(listener, "drv-shell", move |sock, uid, policy| {
-            notify_conn(tx.clone(), sock, uid, policy.name.clone())
-        });
+        let err = match notify_auth {
+            NotifyAuth::Appd(door) => door.serve(listener, "drv-shell", move |sock, uid, policy| {
+                notify_conn(tx.clone(), sock, uid, policy.name.clone())
+            }),
+            NotifyAuth::Vmd(vmd) => serve_notify_vmd(vmd, listener, tx),
+        };
         drv_os::say!("drv-shell: the notification socket: {err:?}");
         process::exit(1);
     });
@@ -1218,5 +1317,42 @@ fn main() {
     if let Err(err) = run() {
         drv_os::say!("drv-shell: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vmd_sock_prefers_cli_over_env_and_defaults_none() {
+        let args = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(parse_vmd_sock(args(&["drv-shell"]), None).unwrap(), None);
+        assert_eq!(
+            parse_vmd_sock(args(&["drv-shell"]), Some(OsString::from(""))).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_vmd_sock(
+                args(&["drv-shell"]),
+                Some(OsString::from("/run/drv2/vmd.sock"))
+            )
+            .unwrap(),
+            Some(PathBuf::from("/run/drv2/vmd.sock"))
+        );
+        assert_eq!(
+            parse_vmd_sock(
+                args(&["drv-shell", "--vmd-sock", "/tmp/custom.sock"]),
+                Some(OsString::from("/run/drv2/vmd.sock"))
+            )
+            .unwrap(),
+            Some(PathBuf::from("/tmp/custom.sock"))
+        );
+        assert_eq!(
+            parse_vmd_sock(args(&["drv-shell", "--vmd-sock=/tmp/eq.sock"]), None).unwrap(),
+            Some(PathBuf::from("/tmp/eq.sock"))
+        );
+        assert!(parse_vmd_sock(args(&["drv-shell", "--vmd-sock"]), None).is_err());
+        assert!(parse_vmd_sock(args(&["drv-shell", "--bogus"]), None).is_err());
     }
 }
