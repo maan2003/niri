@@ -29,12 +29,13 @@ pub const VSOCK_BOOTSTRAP_PORT: u32 = 1;
 /// Host vsock CID (`VMADDR_CID_HOST`).
 pub const VMADDR_CID_HOST: u32 = 2;
 
-/// Control message sent ONLY by Ring 0 `drv` to servers (both Host and Guest) over their
-/// control `SOCK_SEQPACKET` FD.
+/// Control message sent ONLY by Ring 0 `drv` to servers over their control `SOCK_SEQPACKET` FD.
+/// Detach happens automatically on kernel FD EOF (`POLLHUP` / `recv == 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlMsg {
-    /// Attach a peer with 1 accompanying `SCM_RIGHTS` `SOCK_SEQPACKET` capability FD.
+    /// Introduce a peer with 1 accompanying `SCM_RIGHTS` `SOCK_SEQPACKET` capability FD,
+    /// carrying the peer's unforgeable identity (`peer`, `app`, `role`) and privileges (`caps`).
     Attach {
         /// Unique peer/VM identifier (e.g. `"browser"`, `"disp-browser-1"`, `"host"`).
         peer: String,
@@ -48,12 +49,6 @@ pub enum ControlMsg {
         /// disposable flag).
         #[serde(default)]
         caps: PeerCaps,
-    },
-    /// Explicitly detach a previously attached peer (servers also clean up on `EOF`).
-    Detach {
-        peer: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
     },
 }
 
@@ -471,32 +466,9 @@ mod tests {
     }
 
     #[test]
-    fn control_detach_wire_format_and_eof() {
+    fn control_eof_terminates_recv_control() {
         let (drv_end, srv_end) = unix_pair(SockKind::Seqpacket).unwrap();
-
-        let detach_all = ControlMsg::Detach {
-            peer: "disp-browser-1".into(),
-            role: None,
-        };
-        let raw = serde_json::to_string(&detach_all).unwrap();
-        assert_eq!(raw, r#"{"op":"detach","peer":"disp-browser-1"}"#);
-
-        let detach_role = ControlMsg::Detach {
-            peer: "browser".into(),
-            role: Some("wayland".into()),
-        };
-        send_control(drv_end.as_raw_fd(), &detach_all, &[]).unwrap();
-        send_control(drv_end.as_raw_fd(), &detach_role, &[]).unwrap();
         drop(drv_end);
-
-        let (m1, f1) = recv_control(srv_end.as_raw_fd()).unwrap().unwrap();
-        assert_eq!(m1, detach_all);
-        assert!(f1.is_empty());
-
-        let (m2, f2) = recv_control(srv_end.as_raw_fd()).unwrap().unwrap();
-        assert_eq!(m2, detach_role);
-        assert!(f2.is_empty());
-
         assert!(recv_control(srv_end.as_raw_fd()).unwrap().is_none());
     }
 }

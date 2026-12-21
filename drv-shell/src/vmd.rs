@@ -27,7 +27,15 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request<'a> {
     List,
-    Spawn { app: &'a str },
+    Spawn {
+        app: &'a str,
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        args: &'a [String],
+    },
+}
+
+fn slice_is_empty(s: &[String]) -> bool {
+    s.is_empty()
 }
 
 fn default_true() -> bool {
@@ -44,6 +52,9 @@ pub struct VmdApp {
     /// Whether this app should appear in the launcher menu (defaults to true).
     #[serde(default = "default_true")]
     pub menu: bool,
+    /// URI schemes this app is authorized to open (e.g. `["http", "https"]`).
+    #[serde(default)]
+    pub opens: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -153,7 +164,12 @@ impl VmdClient {
 
     /// Requests the launcher to boot or spawn inside `app`'s VM.
     pub fn spawn(&self, app: &str) -> io::Result<SpawnReply> {
-        let resp: SpawnResponse = self.roundtrip(&Request::Spawn { app })?;
+        self.spawn_with_args(app, &[])
+    }
+
+    /// Requests the launcher to boot or spawn inside `app`'s VM with extra arguments (e.g. a URI).
+    pub fn spawn_with_args(&self, app: &str, args: &[String]) -> io::Result<SpawnReply> {
+        let resp: SpawnResponse = self.roundtrip(&Request::Spawn { app, args })?;
         if !resp.ok {
             return Err(io::Error::other(
                 resp.error
@@ -237,16 +253,19 @@ mod tests {
                     name: "browser".to_owned(),
                     uid: 100101,
                     menu: true,
+                    opens: vec![],
                 },
                 VmdApp {
                     name: "terminal".to_owned(),
                     uid: 100102,
                     menu: true,
+                    opens: vec![],
                 },
                 VmdApp {
                     name: "vault".to_owned(),
                     uid: 100103,
                     menu: false,
+                    opens: vec![],
                 },
             ]
         );
@@ -304,16 +323,19 @@ mod tests {
                     name: "browser".to_owned(),
                     uid: 100101,
                     menu: true,
+                    opens: vec!["http".to_owned(), "https".to_owned()],
                 },
                 VmdApp {
                     name: "legacy".to_owned(),
                     uid: 0,
                     menu: true,
+                    opens: vec![],
                 },
                 VmdApp {
                     name: "terminal".to_owned(),
                     uid: 100102,
                     menu: true,
+                    opens: vec![],
                 },
             ]
         );

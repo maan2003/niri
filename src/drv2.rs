@@ -61,8 +61,8 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 /// Register Ring 0 `drv`'s `DRV_CTL_FD` (`SOCK_SEQPACKET`) on `niri`'s Calloop event loop.
 ///
-/// Receives `ControlMsg::Attach` (with 1 `SCM_RIGHTS` `server_cap_fd` when `role == "wayland"`)
-/// and `ControlMsg::Detach`.
+/// Receives `ControlMsg::Attach` (with 1 `SCM_RIGHTS` `server_cap_fd` when `role == "wayland"`).
+/// Peers detach automatically on kernel FD EOF (`POLLHUP` / `recv == 0`).
 pub fn serve_drv_ctl(
     event_loop: &LoopHandle<'static, State>,
     ctl_fd: OwnedFd,
@@ -107,11 +107,6 @@ pub fn serve_drv_ctl(
                     };
                     if let Err(err) = state.niri.register_vm_cap(identity, server_cap_fd) {
                         warn!("drv2 ctl: failed to register capability peer: {err}");
-                    }
-                }
-                Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
-                    if role.as_deref().is_none_or(|r| r == "wayland") && !peer.is_empty() {
-                        state.niri.unregister_vm(&peer);
                     }
                 }
                 Ok(None) => {

@@ -533,8 +533,8 @@ fn conn(tx: Sender<Event>, sock: OwnedFd, uid: u32, app: String) {
     let _ = tx.send(Event::Gone { conn });
 }
 
-/// Control loop on `DRV_CTL_FD`: handles `ControlMsg::Attach` (role `"files"`) and
-/// `ControlMsg::Detach`, spawning one capability acceptor thread per attached peer.
+/// Control loop on `DRV_CTL_FD`: handles `ControlMsg::Attach` (role `"files"`), spawning one
+/// capability acceptor thread per attached peer. Peers detach automatically on FD EOF.
 fn serve_ctl(ctl_fd: OwnedFd, tx: Sender<Event>) {
     let mut peers: HashMap<String, OwnedFd> = HashMap::new();
     loop {
@@ -585,13 +585,6 @@ fn serve_ctl(ctl_fd: OwnedFd, tx: Sender<Event>) {
                     }
                     let _ = tx_accept.send(Event::PeerDetached { peer, app });
                 });
-            }
-            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
-                if role.as_deref().is_none_or(|r| r == "files") {
-                    if let Some(fd) = peers.remove(&peer) {
-                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
-                    }
-                }
             }
             Ok(None) => break,
             Err(err) => {
@@ -810,16 +803,6 @@ mod tests {
 
         drop(sock);
         drop(cli_cap);
-
-        cap::send_control(
-            drv_ctl.as_raw_fd(),
-            &ControlMsg::Detach {
-                peer: "browser-1".to_owned(),
-                role: Some("files".to_owned()),
-            },
-            &[],
-        )
-        .unwrap();
         drop(drv_ctl);
         ctl_thread.join().unwrap();
 

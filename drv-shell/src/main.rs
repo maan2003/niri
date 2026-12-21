@@ -13,7 +13,7 @@ mod vmd;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, Read as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -1219,9 +1219,118 @@ fn ask_wire_for_role(role: &str, app: &str) -> Option<Wire> {
     }
 }
 
-/// Control loop on `DRV_CTL_FD`: accepts `ControlMsg::Attach` for `"notify"`, `"agent-ask"`,
-/// `"fido-ask"`, `"cast-ask"`, and `"ask"` capability FDs, and cleans up on `Detach` / EOF.
-fn serve_ctl(ctl_fd: OwnedFd, notify_tx: Sender<Event>, ask_tx: Sender<AskEvent>) {
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum OpenUriReq {
+    OpenUri { uri: String },
+}
+
+#[derive(serde::Serialize)]
+struct OpenUriReply {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vm_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn app_handles_scheme(opens: &[String], scheme: &str) -> bool {
+    let needle = scheme.trim().to_ascii_lowercase();
+    opens.iter().any(|entry| {
+        let norm = entry
+            .trim()
+            .trim_end_matches("://")
+            .trim_end_matches(':')
+            .to_ascii_lowercase();
+        norm == needle
+    })
+}
+
+fn open_uri_conn(vmd: &VmdClient, sock: OwnedFd) {
+    let mut stream = UnixStream::from(sock);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut line = String::new();
+    let reply = match BufReader::new(&stream).read_line(&mut line) {
+        Ok(0) => return,
+        Ok(_) => match serde_json::from_str::<OpenUriReq>(&line) {
+            Ok(OpenUriReq::OpenUri { uri }) => route_open_uri(vmd, &uri),
+            Err(err) => OpenUriReply {
+                ok: false,
+                vm_id: None,
+                pid: None,
+                error: Some(format!("invalid open_uri request: {err}")),
+            },
+        },
+        Err(err) => OpenUriReply {
+            ok: false,
+            vm_id: None,
+            pid: None,
+            error: Some(format!("read error: {err}")),
+        },
+    };
+    if let Ok(mut out) = serde_json::to_vec(&reply) {
+        out.push(b'\n');
+        let _ = stream.write_all(&out);
+    }
+}
+
+fn route_open_uri(vmd: &VmdClient, uri: &str) -> OpenUriReply {
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return OpenUriReply {
+            ok: false,
+            vm_id: None,
+            pid: None,
+            error: Some(format!("invalid URI (missing scheme): {uri}")),
+        };
+    };
+    let apps = match vmd.list_apps() {
+        Ok(a) => a,
+        Err(err) => {
+            return OpenUriReply {
+                ok: false,
+                vm_id: None,
+                pid: None,
+                error: Some(format!("launcher list error: {err}")),
+            };
+        }
+    };
+    let Some(app) = apps.into_iter().find(|a| app_handles_scheme(&a.opens, scheme)) else {
+        return OpenUriReply {
+            ok: false,
+            vm_id: None,
+            pid: None,
+            error: Some(format!("no app configured to open URI scheme '{scheme}'")),
+        };
+    };
+    match vmd.spawn_with_args(&app.name, &[uri.to_owned()]) {
+        Ok(r) => OpenUriReply {
+            ok: true,
+            vm_id: r.vm_id,
+            pid: r.pid,
+            error: None,
+        },
+        Err(err) => OpenUriReply {
+            ok: false,
+            vm_id: None,
+            pid: None,
+            error: Some(format!("launcher spawn error: {err}")),
+        },
+    }
+}
+
+/// Control loop on `DRV_CTL_FD`: accepts `ControlMsg::Attach` for `"notify"`, `"open_uri"`,
+/// `"agent-ask"`, `"fido-ask"`, `"cast-ask"`, and `"ask"` capability FDs. Peers detach
+/// automatically on kernel FD EOF.
+fn serve_ctl(
+    ctl_fd: OwnedFd,
+    notify_tx: Sender<Event>,
+    ask_tx: Sender<AskEvent>,
+    vmd: VmdClient,
+) {
     let mut peers: HashMap<(String, String), OwnedFd> = HashMap::new();
     loop {
         match cap::recv_control(ctl_fd.as_raw_fd()) {
@@ -1266,6 +1375,33 @@ fn serve_ctl(ctl_fd: OwnedFd, notify_tx: Sender<Event>, ask_tx: Sender<AskEvent>
                             }
                         }
                     });
+                } else if role == "open_uri" {
+                    let server_cap_fd = fds.remove(0);
+                    let key = (peer.clone(), role.clone());
+                    if let Some(old) = peers.remove(&key) {
+                        let _ = rustix::net::shutdown(&old, rustix::net::Shutdown::Both);
+                    }
+                    if let Ok(dup) = server_cap_fd.try_clone() {
+                        peers.insert(key, dup);
+                    }
+                    let vmd_cli = vmd.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            match cap::accept_cap(server_cap_fd.as_raw_fd()) {
+                                Ok(Some(sock)) => {
+                                    let vmd_cli = vmd_cli.clone();
+                                    std::thread::spawn(move || open_uri_conn(&vmd_cli, sock));
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    drv_os::say!(
+                                        "drv-shell: open_uri accept_cap for {peer} ({app}): {err}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
                 } else if let Some(wire) = ask_wire_for_role(&role, &app) {
                     let server_cap_fd = fds.remove(0);
                     let key = (peer.clone(), role.clone());
@@ -1295,18 +1431,6 @@ fn serve_ctl(ctl_fd: OwnedFd, notify_tx: Sender<Event>, ask_tx: Sender<AskEvent>
                     drv_os::say!(
                         "drv-shell: ignoring attach for peer={peer:?} app={app:?} role={role:?}"
                     );
-                }
-            }
-            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
-                let matching: Vec<(String, String)> = peers
-                    .keys()
-                    .filter(|(p, r)| p == &peer && role.as_deref().is_none_or(|want| r == want))
-                    .cloned()
-                    .collect();
-                for key in matching {
-                    if let Some(fd) = peers.remove(&key) {
-                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
-                    }
                 }
             }
             Ok(None) => break,
@@ -1497,8 +1621,9 @@ fn run() -> Result<(), String> {
         })
         .map_err(|e| format!("timer: {e}"))?;
 
+    let vmd_for_ctl = app.menu.vmd.clone();
     std::thread::spawn(move || {
-        serve_ctl(ctl_fd, notify_tx, ask_tx);
+        serve_ctl(ctl_fd, notify_tx, ask_tx, vmd_for_ctl);
         drv_os::say!("drv-shell: DRV_CTL_FD closed; exiting");
         process::exit(1);
     });
@@ -1580,7 +1705,57 @@ mod tests {
         let (notify_tx, notify_rx) = channel::channel::<Event>();
         let (ask_tx, ask_rx) = channel::channel::<AskEvent>();
 
-        let ctl_thread = std::thread::spawn(move || serve_ctl(srv_ctl, notify_tx, ask_tx));
+        let (launcher_srv, launcher_cli) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        let vmd_cli = VmdClient::from_cap(launcher_cli);
+
+        let ctl_thread = std::thread::spawn(move || serve_ctl(srv_ctl, notify_tx, ask_tx, vmd_cli));
+
+        // 0. Verify open_uri routing over DRV_CTL_FD -> DRV_CAP_LAUNCHER_FD.
+        let (u_srv_cap, u_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+        cap::send_control(
+            drv_ctl.as_raw_fd(),
+            &ControlMsg::Attach {
+                peer: "mail-1".to_owned(),
+                app: "mail".to_owned(),
+                role: "open_uri".to_owned(),
+                caps: PeerCaps::default(),
+            },
+            &[u_srv_cap.as_raw_fd()],
+        )
+        .unwrap();
+        drop(u_srv_cap);
+
+        let mock_drv = std::thread::spawn(move || {
+            let s1 = cap::accept_cap(launcher_srv.as_raw_fd()).unwrap().unwrap();
+            let mut st1 = UnixStream::from(s1);
+            let mut l1 = String::new();
+            BufReader::new(&st1).read_line(&mut l1).unwrap();
+            assert!(l1.contains("\"list\""));
+            st1.write_all(
+                b"{\"ok\":true,\"apps\":[{\"name\":\"browser\",\"uid\":100101,\"menu\":true,\"opens\":[\"https\"]}]}\n",
+            )
+            .unwrap();
+
+            let s2 = cap::accept_cap(launcher_srv.as_raw_fd()).unwrap().unwrap();
+            let mut st2 = UnixStream::from(s2);
+            let mut l2 = String::new();
+            BufReader::new(&st2).read_line(&mut l2).unwrap();
+            assert!(l2.contains("\"browser\"") && l2.contains("https://nixos.org"));
+            st2.write_all(b"{\"ok\":true,\"vm_id\":\"browser\",\"pid\":77}\n")
+                .unwrap();
+        });
+
+        let u_stream = cap::connect_cap(u_cli_cap.as_raw_fd(), SockKind::Stream).unwrap();
+        let mut u_sock = UnixStream::from(u_stream);
+        u_sock
+            .write_all(b"{\"op\":\"open_uri\",\"uri\":\"https://nixos.org\"}\n")
+            .unwrap();
+        let mut u_reply = String::new();
+        BufReader::new(&u_sock).read_line(&mut u_reply).unwrap();
+        assert!(u_reply.contains("\"ok\":true") && u_reply.contains("\"browser\""), "got {u_reply}");
+        mock_drv.join().unwrap();
+        drop(u_sock);
+        drop(u_cli_cap);
 
         // 1. Attach notify peer.
         let (n_srv_cap, n_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();

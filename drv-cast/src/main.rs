@@ -672,8 +672,8 @@ fn reader<T: serde::de::DeserializeOwned + Send + 'static>(
     });
 }
 
-/// Control loop on `DRV_CTL_FD`: handles `ControlMsg::Attach` (role `"cast"`) and
-/// `ControlMsg::Detach`, spawning one capability acceptor thread per attached peer.
+/// Control loop on `DRV_CTL_FD`: handles `ControlMsg::Attach` (role `"cast"`), spawning one
+/// capability acceptor thread per attached peer. Peers detach automatically on FD EOF.
 fn serve_ctl(ctl_fd: OwnedFd, tx: mpsc::Sender<Event>) {
     let mut peers: HashMap<String, OwnedFd> = HashMap::new();
     loop {
@@ -725,13 +725,6 @@ fn serve_ctl(ctl_fd: OwnedFd, tx: mpsc::Sender<Event>) {
                     }
                     let _ = tx_accept.send(Event::PeerDetached { peer });
                 });
-            }
-            Ok(Some((ControlMsg::Detach { peer, role }, _))) => {
-                if role.as_deref().is_none_or(|r| r == "cast") {
-                    if let Some(fd) = peers.remove(&peer) {
-                        let _ = rustix::net::shutdown(&fd, rustix::net::Shutdown::Both);
-                    }
-                }
             }
             Ok(None) => break,
             Err(err) => {
@@ -891,16 +884,6 @@ mod tests {
 
         drop(sock);
         drop(cli_cap);
-
-        cap::send_control(
-            drv_ctl.as_raw_fd(),
-            &ControlMsg::Detach {
-                peer: "meet-1".to_owned(),
-                role: Some("cast".to_owned()),
-            },
-            &[],
-        )
-        .unwrap();
         drop(drv_ctl);
         ctl_thread.join().unwrap();
 

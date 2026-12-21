@@ -507,16 +507,8 @@ fn drv_ctl_attach_connect_cap_and_detach_with_zero_sockets() {
     assert!(!f.niri().drv2_vm_listeners.contains_key("browser-1"));
     assert!(f.niri().drv2_vm_listeners.contains_key("shell-disp"));
 
-    // Explicit ControlMsg::Detach removes shell-disp cleanly.
-    cap::send_control(
-        drv_ctl.as_raw_fd(),
-        &ControlMsg::Detach {
-            peer: "shell-disp".to_owned(),
-            role: Some("wayland".to_owned()),
-        },
-        &[],
-    )
-    .unwrap();
+    // Peer client cap EOF removes shell-disp automatically (no explicit Detach message needed).
+    drop(shell_cli_cap);
     f.dispatch();
     assert!(f.niri().drv2_vm_listeners.is_empty());
 
