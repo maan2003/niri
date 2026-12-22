@@ -106,17 +106,39 @@ fn serve(private: &Path, ssh_agent: &Path, ssh_add: &Path) -> Result<(), String>
     let _ = fs::remove_file(ASKPASS);
     let askpass = UnixListener::bind(ASKPASS).map_err(|e| format!("{ASKPASS}: {e}"))?;
     let me = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut agent = Command::new(ssh_agent)
+    let mut agent_cmd = Command::new(ssh_agent);
+    agent_cmd
         .arg("-D")
         .arg("-a")
         .arg(private)
         // Its prompts (a PIN, a touch) run us; `force`: it has no display and no terminal.
+        // Pipe stderr (not a TTY) and detach any controlling terminal via `setsid()` so
+        // OpenSSH `notify_start(0, ...)` invokes `SSH_ASKPASS` for YubiKey touch prompts
+        // instead of printing `\rConfirm user presence...` directly to stderr/hvc0.
         .env("SSH_ASKPASS", &me)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env("DRV_ASKPASS", ASKPASS)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            agent_cmd.pre_exec(|| {
+                let _ = rustix::process::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut agent = agent_cmd
         .spawn()
         .map_err(|e| format!("{}: {e}", ssh_agent.display()))?;
+    if let Some(mut stderr) = agent.stderr.take() {
+        std::thread::spawn(move || {
+            let mut out = io::stderr();
+            let _ = io::copy(&mut stderr, &mut out);
+        });
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     while !private.exists() {
         if let Ok(Some(status)) = agent.try_wait() {
