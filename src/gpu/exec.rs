@@ -44,10 +44,10 @@ pub(crate) struct Tables {
 }
 
 /// Textures up to this many pixels keep a CPU copy in `Tables::memory`.
-const STAGING_MAX_PIXELS: i32 = 512 * 512;
+const STAGING_MAX_PIXELS: i32 = 128 * 128;
 
 fn keep_staging(size: Size<i32, Buffer>) -> bool {
-    size.w * size.h <= STAGING_MAX_PIXELS
+    i64::from(size.w) * i64::from(size.h) <= i64::from(STAGING_MAX_PIXELS)
 }
 
 /// Copies `region` into `mem` from `src`, which points at the region's first pixel in memory
@@ -83,6 +83,7 @@ unsafe fn patch_memory(
 #[derive(Default)]
 pub struct ShmPools {
     pools: HashMap<(u64, u64), PoolMap>,
+    total_bytes: usize,
     tick: u64,
 }
 
@@ -91,12 +92,23 @@ struct PoolMap {
     last_used: u64,
 }
 
-const MAX_POOL_MAPS: usize = 256;
+const MAX_POOL_MAPS: usize = 24;
+const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 
 impl ShmPools {
     /// Base pointer of a read-only mapping covering at least `len` bytes of the pool behind
     /// `file`, or `None` if the pool may shrink (caller falls back to `pread`).
     fn map_sealed(&mut self, file: &File, len: usize) -> Option<*const u8> {
+        self.map_sealed_with_limits(file, len, MAX_POOL_MAPS, MAX_POOL_BYTES)
+    }
+
+    fn map_sealed_with_limits(
+        &mut self,
+        file: &File,
+        len: usize,
+        max_maps: usize,
+        max_bytes: usize,
+    ) -> Option<*const u8> {
         // SAFETY: plain fcntl on a valid fd.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
@@ -104,7 +116,7 @@ impl ShmPools {
         }
         let stat = rustix::fs::fstat(file).ok()?;
         let file_len = usize::try_from(stat.st_size).ok()?;
-        if len > file_len {
+        if file_len == 0 || len > file_len {
             return None;
         }
         let key = (stat.st_dev as u64, stat.st_ino as u64);
@@ -115,23 +127,18 @@ impl ShmPools {
                 return Some(pool.map.as_ptr());
             }
             // The pool grew (allowed by F_SEAL_SHRINK); map it again at the new size.
-            self.pools.remove(&key);
+            if let Some(old) = self.pools.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.map.len());
+            }
         }
         let map = memmap2::MmapOptions::new()
             .len(file_len)
             .map_raw_read_only(file)
             .ok()?;
-        if self.pools.len() >= MAX_POOL_MAPS {
-            if let Some(oldest) = self
-                .pools
-                .iter()
-                .min_by_key(|(_, p)| p.last_used)
-                .map(|(k, _)| *k)
-            {
-                self.pools.remove(&oldest);
-            }
-        }
+        let map_len = map.len();
+        self.evict_for(map_len, max_maps, max_bytes);
         let ptr = map.as_ptr();
+        self.total_bytes = self.total_bytes.saturating_add(map_len);
         self.pools.insert(
             key,
             PoolMap {
@@ -140,6 +147,28 @@ impl ShmPools {
             },
         );
         Some(ptr)
+    }
+
+    /// Evicts least-recently-used pools until inserting `incoming_len` satisfies both `max_maps`
+    /// and `max_bytes`. A single pool larger than `max_bytes` is still permitted alone once all
+    /// prior entries have been evicted.
+    fn evict_for(&mut self, incoming_len: usize, max_maps: usize, max_bytes: usize) {
+        while !self.pools.is_empty()
+            && (self.pools.len() >= max_maps
+                || self.total_bytes.saturating_add(incoming_len) > max_bytes)
+        {
+            let Some(oldest) = self
+                .pools
+                .iter()
+                .min_by_key(|(_, p)| p.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.pools.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.map.len());
+            }
+        }
     }
 }
 
@@ -671,4 +700,138 @@ fn execute_one(
         Command::Frame(_) => bail!("frame inside a frame"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sealed_memfd(size: u64) -> File {
+        let fd = smithay::reexports::rustix::fs::memfd_create(
+            "shm-pool-test",
+            smithay::reexports::rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .expect("memfd_create");
+        smithay::reexports::rustix::fs::ftruncate(&fd, size).expect("ftruncate");
+        smithay::reexports::rustix::fs::fcntl_add_seals(
+            &fd,
+            smithay::reexports::rustix::fs::SealFlags::SHRINK,
+        )
+        .expect("F_SEAL_SHRINK");
+        File::from(fd)
+    }
+
+    #[test]
+    fn keep_staging_respects_128x128_cap() {
+        assert!(keep_staging(Size::from((64, 64))));
+        assert!(keep_staging(Size::from((128, 128))));
+        assert!(!keep_staging(Size::from((129, 128))));
+        assert!(!keep_staging(Size::from((256, 256))));
+    }
+
+    #[test]
+    fn shm_pools_byte_cap_lru_eviction_and_oversized_single_pool() {
+        let mut pools = ShmPools::default();
+        let page = 4096usize;
+        let max_maps = 8;
+        let max_bytes = 3 * page; // 12 KiB budget
+
+        let f1 = sealed_memfd(page as u64);
+        let f2 = sealed_memfd(page as u64);
+        let f3 = sealed_memfd(page as u64);
+        let f4 = sealed_memfd((2 * page) as u64);
+
+        let p1 = pools
+            .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
+            .unwrap();
+        let _p2 = pools
+            .map_sealed_with_limits(&f2, page, max_maps, max_bytes)
+            .unwrap();
+        let _p3 = pools
+            .map_sealed_with_limits(&f3, page, max_maps, max_bytes)
+            .unwrap();
+        assert_eq!(pools.pools.len(), 3);
+        assert_eq!(pools.total_bytes, 3 * page);
+
+        // Touch f1 so f2 becomes the least-recently-used pool.
+        let p1_again = pools
+            .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
+            .unwrap();
+        assert_eq!(p1, p1_again, "cache hit must reuse existing mapping");
+
+        // Inserting a 2-page pool (f4) must evict f2 and f3 (LRU), keeping f1 + f4 = 3 pages.
+        assert!(pools
+            .map_sealed_with_limits(&f4, 2 * page, max_maps, max_bytes)
+            .is_some());
+        assert_eq!(pools.pools.len(), 2);
+        assert_eq!(pools.total_bytes, 3 * page);
+        // f1 must still be cached at the exact same pointer.
+        assert_eq!(
+            pools
+                .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
+                .unwrap(),
+            p1
+        );
+
+        // A single pool larger than max_bytes must still succeed alone without crashing.
+        let huge = sealed_memfd((5 * page) as u64);
+        assert!(pools
+            .map_sealed_with_limits(&huge, 5 * page, max_maps, max_bytes)
+            .is_some());
+        assert_eq!(pools.pools.len(), 1);
+        assert_eq!(pools.total_bytes, 5 * page);
+
+        // The next normal pool insert evicts the oversized pool to restore the byte budget.
+        assert!(pools
+            .map_sealed_with_limits(&f2, page, max_maps, max_bytes)
+            .is_some());
+        assert_eq!(pools.pools.len(), 1);
+        assert_eq!(pools.total_bytes, page);
+    }
+
+    #[test]
+    fn shm_pools_count_cap_and_growth_accounting() {
+        let mut pools = ShmPools::default();
+        let page = 4096usize;
+        let max_maps = 2;
+        let max_bytes = 64 * page;
+
+        let f1 = sealed_memfd(page as u64);
+        let f2 = sealed_memfd(page as u64);
+        let f3 = sealed_memfd(page as u64);
+
+        let p1 = pools
+            .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
+            .unwrap();
+        let _p2 = pools
+            .map_sealed_with_limits(&f2, page, max_maps, max_bytes)
+            .unwrap();
+        // Touch f1 so f2 is LRU.
+        assert_eq!(
+            pools
+                .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
+                .unwrap(),
+            p1
+        );
+        // Inserting f3 hits count cap (2) and evicts f2, preserving f1.
+        assert!(pools
+            .map_sealed_with_limits(&f3, page, max_maps, max_bytes)
+            .is_some());
+        assert_eq!(pools.pools.len(), 2);
+        assert_eq!(pools.total_bytes, 2 * page);
+        assert_eq!(
+            pools
+                .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
+                .unwrap(),
+            p1
+        );
+
+        // Growing f1 updates total_bytes accurately.
+        smithay::reexports::rustix::fs::ftruncate(&f1, (3 * page) as u64).expect("grow");
+        assert!(pools
+            .map_sealed_with_limits(&f1, 3 * page, max_maps, max_bytes)
+            .is_some());
+        assert_eq!(pools.pools.len(), 2);
+        assert_eq!(pools.total_bytes, 4 * page);
+    }
 }

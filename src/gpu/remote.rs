@@ -135,14 +135,38 @@ impl Shared {
     }
 
     fn flush(&self) -> Result<(), RemoteError> {
-        let pending = mem::take(&mut *self.pending.lock().unwrap());
-        if pending.commands.is_empty() {
-            return Ok(());
-        }
+        let (commands, fds) = {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.commands.is_empty() {
+                return Ok(());
+            }
+            pending.bytes = 0;
+            (mem::take(&mut pending.commands), mem::take(&mut pending.fds))
+        };
         let mut client = self.client.lock().unwrap();
         client
-            .execute(pending.commands, &pending.fds)
+            .execute(commands, &fds)
             .map_err(|err| RemoteError::Gpu(format!("{err:#}")))
+    }
+
+    /// Removes dead `WeakDmabuf` entries from `dmabuf_cache` and drops their `RemoteTexture`
+    /// handles outside the cache lock so `TexInner::drop` can queue `DestroyTexture` safely.
+    fn prune_dmabuf_cache(&self) -> usize {
+        let mut dead = Vec::new();
+        {
+            let mut cache = self.dmabuf_cache.lock().unwrap();
+            cache.retain(|weak, texture| {
+                if weak.upgrade().is_some() {
+                    true
+                } else {
+                    dead.push(texture.clone());
+                    false
+                }
+            });
+        }
+        let count = dead.len();
+        drop(dead);
+        count
     }
 
     fn alloc_id(&self) -> TexId {
@@ -532,6 +556,7 @@ impl RemoteRenderer {
     }
 
     pub fn flush(&self) -> Result<(), RemoteError> {
+        self.shared.prune_dmabuf_cache();
         self.shared.flush()
     }
 
@@ -919,6 +944,7 @@ impl Frame for RemoteFrame<'_, '_> {
     fn finish(mut self) -> Result<SyncPoint, RemoteError> {
         let scene = self.take_scene();
         self.renderer.shared.close_frame(Some(scene));
+        self.renderer.shared.prune_dmabuf_cache();
         if let Target::Dmabuf(_) = self.target.target {
             // The caller hands this buffer to another process right away (PipeWire, an
             // image-copy client), so make "signaled" true: run and finish it on the GPU now.
@@ -1002,6 +1028,15 @@ impl Renderer for RemoteRenderer {
     }
 
     fn wait(&mut self, _sync: &SyncPoint) -> Result<(), RemoteError> {
+        Ok(())
+    }
+
+    fn cleanup_texture_cache(&mut self) -> Result<(), RemoteError> {
+        let pruned = self.shared.prune_dmabuf_cache();
+        let has_pending = !self.shared.pending.lock().unwrap().commands.is_empty();
+        if pruned > 0 || has_pending {
+            self.shared.flush()?;
+        }
         Ok(())
     }
 }
@@ -1265,12 +1300,12 @@ impl ImportDma for RemoteRenderer {
     ) -> Result<RemoteTexture, RemoteError> {
         let weak = dmabuf.weak();
         {
-            let mut cache = self.shared.dmabuf_cache.lock().unwrap();
+            let cache = self.shared.dmabuf_cache.lock().unwrap();
             if let Some(texture) = cache.get(&weak).cloned() {
                 return Ok(texture);
             }
-            cache.retain(|weak, _| weak.upgrade().is_some());
         }
+        self.shared.prune_dmabuf_cache();
 
         let format = dmabuf.format();
         let (desc, fds) = super::exec::describe_dmabuf(dmabuf)
@@ -1328,5 +1363,72 @@ impl ExportMem for RemoteRenderer {
 
     fn map_texture<'a>(&mut self, mapping: &'a RemoteMapping) -> Result<&'a [u8], RemoteError> {
         Ok(&mapping.data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::client::Mode;
+    use smithay::backend::allocator::dmabuf::DmabufFlags;
+
+    fn dummy_dmabuf() -> Dmabuf {
+        let fd = smithay::reexports::rustix::fs::memfd_create(
+            "dmabuf-cache-test",
+            smithay::reexports::rustix::fs::MemfdFlags::empty(),
+        )
+        .expect("memfd_create");
+        let mut builder = Dmabuf::builder(
+            (16, 16),
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        assert!(builder.add_plane(Arc::new(fd), 0, 64));
+        builder.build().expect("dummy dmabuf")
+    }
+
+    #[test]
+    fn cleanup_texture_cache_prunes_dead_dmabufs_and_flushes() {
+        let Ok(client) = GpuClient::spawn_thread(Mode::Headless) else {
+            eprintln!("no Vulkan renderer available, skipping");
+            return;
+        };
+        let mut renderer = RemoteRenderer::new(client);
+
+        let live = dummy_dmabuf();
+        let dead = dummy_dmabuf();
+        let live_tex = renderer.texture(renderer.shared.alloc_id(), (16, 16).into(), None);
+        let dead_tex = renderer.texture(renderer.shared.alloc_id(), (16, 16).into(), None);
+
+        {
+            let mut cache = renderer.shared.dmabuf_cache.lock().unwrap();
+            cache.insert(live.weak(), live_tex);
+            cache.insert(dead.weak(), dead_tex);
+        }
+        assert_eq!(renderer.shared.dmabuf_cache.lock().unwrap().len(), 2);
+
+        // Drop `dead` so its WeakDmabuf becomes dead while `live` remains alive.
+        drop(dead);
+
+        // cleanup_texture_cache must evict the dead entry and flush its DestroyTexture.
+        renderer.cleanup_texture_cache().unwrap();
+        assert_eq!(renderer.shared.dmabuf_cache.lock().unwrap().len(), 1);
+        assert!(renderer
+            .shared
+            .dmabuf_cache
+            .lock()
+            .unwrap()
+            .contains_key(&live.weak()));
+        assert!(
+            renderer
+                .shared
+                .pending
+                .lock()
+                .unwrap()
+                .commands
+                .is_empty(),
+            "DestroyTexture commands must be flushed promptly"
+        );
     }
 }

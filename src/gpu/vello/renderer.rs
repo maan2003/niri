@@ -79,6 +79,9 @@ impl VelloTexture {
     pub fn is_imported(&self) -> bool {
         self.0.imported.is_some()
     }
+    pub(super) fn same_id(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
 }
 impl Texture for VelloTexture {
     fn width(&self) -> u32 {
@@ -162,6 +165,9 @@ impl SubmissionMetrics {
     }
 }
 
+/// Maximum number of distinct `(width, height)` depth views cached on `VelloRenderer`.
+const MAX_DEPTH_CACHE: usize = 4;
+
 struct Rasterizer {
     renderer: vello_gpu::Renderer,
     resources: Resources,
@@ -180,6 +186,8 @@ pub(crate) struct VelloRenderer {
     render_formats: FormatSet,
     imports: HashMap<(WeakDmabuf, bool), Weak<TextureInner>>,
     rasterizers: HashMap<wgpu::TextureFormat, Rasterizer>,
+    /// Bounded MRU cache of Vello depth texture views keyed by `(width, height)`.
+    depth_cache: Vec<((u16, u16), wgpu::TextureView)>,
     next_texture: u64,
     metrics: SubmissionMetrics,
     last_metrics: Instant,
@@ -188,7 +196,7 @@ pub(crate) struct VelloRenderer {
     debug: DebugFlags,
     blend: Option<BlendParams>,
     pub(crate) effects: effects::Effects,
-    opaque_pipeline: wgpu::RenderPipeline,
+    opaque_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 impl fmt::Debug for VelloRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -324,7 +332,7 @@ impl VelloRenderer {
         };
         let errors = scopes(&device);
         let effects = effects::Effects::new(&device);
-        let opaque_pipeline = opaque_pipeline(&device);
+        let opaque_pipelines = opaque_pipelines(&device);
         let mut renderer = Self {
             device,
             queue,
@@ -336,6 +344,7 @@ impl VelloRenderer {
             render_formats,
             imports: HashMap::new(),
             rasterizers: HashMap::new(),
+            depth_cache: Vec::new(),
             next_texture: 1,
             metrics: SubmissionMetrics::default(),
             last_metrics: Instant::now(),
@@ -343,7 +352,7 @@ impl VelloRenderer {
             upscale: TextureFilter::Linear,
             debug: DebugFlags::empty(),
             effects,
-            opaque_pipeline,
+            opaque_pipelines,
             blend: None,
         };
         // Initialize all target pipelines before sealing the GPU process.
@@ -381,10 +390,20 @@ impl VelloRenderer {
             &normalized,
             TargetInit::Clear(Default::default()),
         )?;
-        // Startup pipeline warm-up is not steady-state compositor latency.
+        // Startup pipeline warm-up is not steady-state compositor latency or scratch cache state.
+        renderer.effects.clear_scratch();
+        renderer.depth_cache.clear();
         renderer.metrics = SubmissionMetrics::default();
         renderer.last_metrics = Instant::now();
         Ok(renderer)
+    }
+    #[cfg(test)]
+    pub(crate) fn submission_count(&self) -> u64 {
+        self.metrics.count
+    }
+    #[cfg(test)]
+    pub(crate) fn reset_submission_count(&mut self) {
+        self.metrics = SubmissionMetrics::default();
     }
     pub fn device(&self) -> &wgpu::Device {
         &self.device
@@ -462,14 +481,15 @@ impl VelloRenderer {
         check_scopes(errors)?;
         Ok(self.wrap(texture, Some(format), false, None))
     }
-    pub fn create_effect_texture(
+    pub fn create_effect_texture_with_format(
         &mut self,
         size: Size<i32, Buffer>,
+        format: wgpu::TextureFormat,
     ) -> Result<VelloTexture, VelloError> {
         self.check_size(size)?;
         let errors = scopes(&self.device);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("niri HDR intermediate"),
+            label: Some("niri effect intermediate"),
             size: wgpu::Extent3d {
                 width: size.w as u32,
                 height: size.h as u32,
@@ -478,7 +498,7 @@ impl VelloRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
@@ -498,6 +518,35 @@ impl VelloRenderer {
             flipped: false,
             imported: None,
         })))
+    }
+    pub(crate) fn acquire_effect_texture(
+        &mut self,
+        size: Size<i32, Buffer>,
+        format: wgpu::TextureFormat,
+    ) -> Result<VelloTexture, VelloError> {
+        self.check_size(size)?;
+        let key = (size.w as u32, size.h as u32, format);
+        if let Some(texture) = self.effects.acquire_scratch(key) {
+            return Ok(texture);
+        }
+        let texture = self.create_effect_texture_with_format(size, format)?;
+        self.effects.insert_scratch(key, texture.clone());
+        Ok(texture)
+    }
+    fn depth_texture_view(&mut self, render_size: &RenderSize) -> wgpu::TextureView {
+        let key = (render_size.width, render_size.height);
+        if let Some(pos) = self.depth_cache.iter().position(|(k, _)| *k == key) {
+            let entry = self.depth_cache.remove(pos);
+            let view = entry.1.clone();
+            self.depth_cache.push(entry);
+            return view;
+        }
+        if self.depth_cache.len() >= MAX_DEPTH_CACHE {
+            self.depth_cache.remove(0);
+        }
+        let view = vello_gpu::Renderer::create_depth_texture_view(&self.device, render_size);
+        self.depth_cache.push((key, view.clone()));
+        view
     }
     fn check_size(&self, size: Size<i32, Buffer>) -> Result<(), VelloError> {
         ensure!(
@@ -610,6 +659,7 @@ impl VelloRenderer {
     }
 
     fn log_metrics(&mut self) {
+        self.effects.prune_idle_scratch();
         let metrics = std::mem::take(&mut self.metrics);
         let interval = self.last_metrics.elapsed();
         self.last_metrics = Instant::now();
@@ -903,8 +953,7 @@ impl VelloRenderer {
                 width: target.width() as u16,
                 height: target.height() as u16,
             };
-            let depth =
-                vello_gpu::Renderer::create_depth_texture_view(&renderer.device, &render_size);
+            let depth = renderer.depth_texture_view(&render_size);
             let format = target.texture().format();
             renderer.rasterizer(format);
             let rasterizer = renderer.rasterizers.get_mut(&format).unwrap();
@@ -1006,24 +1055,37 @@ impl VelloRenderer {
         if !source.is_imported() && !source.force_opaque() {
             return Ok(source.clone());
         }
-        let target = if source.force_opaque() {
-            self.create_effect_texture(source.size())?
+        let gpu_format = if source.force_opaque() {
+            let fmt = source.texture().format();
+            if self.opaque_pipelines.contains_key(&fmt) {
+                fmt
+            } else {
+                wgpu::TextureFormat::Rgba16Float
+            }
         } else {
-            self.create_texture(
+            dmabuf::texture_format(
                 source
                     .0
                     .format
                     .context("resident source format unavailable")?,
-                source.size(),
             )?
         };
-        self.submit(&[source.clone()], |renderer, encoder| {
+        let target = if source.flipped() {
+            self.create_effect_texture_with_format(source.size(), gpu_format)?
+        } else {
+            self.acquire_effect_texture(source.size(), gpu_format)?
+        };
+        self.submit(&[source.clone(), target.clone()], |renderer, encoder| {
             if source.force_opaque() {
+                let pipeline = renderer
+                    .opaque_pipelines
+                    .get(&gpu_format)
+                    .expect("opaque pipeline pre-created for gpu_format");
                 let bind = renderer
                     .device
                     .create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("opaque DMA-buf view"),
-                        layout: &renderer.opaque_pipeline.get_bind_group_layout(0),
+                        layout: &pipeline.get_bind_group_layout(0),
                         entries: &[wgpu::BindGroupEntry {
                             binding: 0,
                             resource: wgpu::BindingResource::TextureView(source.view()),
@@ -1042,7 +1104,7 @@ impl VelloRenderer {
                     })],
                     ..Default::default()
                 });
-                pass.set_pipeline(&renderer.opaque_pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &bind, &[]);
                 pass.draw(0..3, 0..1);
             } else {
@@ -1059,13 +1121,11 @@ impl VelloRenderer {
             Ok(())
         })?;
         // A resident copy retains the source's orientation metadata.
-        let texture = self.wrap(
-            target.texture().clone(),
-            target.format(),
-            source.flipped(),
-            None,
-        );
-        Ok(texture)
+        if source.flipped() {
+            Ok(self.wrap(target.texture().clone(), None, true, None))
+        } else {
+            Ok(target)
+        }
     }
     /// # Safety
     /// Rows must be readable for width*4 bytes, and stride must describe the caller's sealed pool.
@@ -1162,7 +1222,7 @@ unsafe fn copy_rows(src: *const u8, stride: usize, row_bytes: usize, rows: usize
     bytes
 }
 
-fn opaque_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+fn opaque_pipelines(device: &wgpu::Device) -> HashMap<wgpu::TextureFormat, wgpu::RenderPipeline> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("XRGB normalization"),
         source: wgpu::ShaderSource::Wgsl(
@@ -1179,31 +1239,37 @@ fn opaque_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
             .into(),
         ),
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("XRGB normalization"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    effects::EFFECT_FORMATS
+        .iter()
+        .map(|&format| {
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("XRGB normalization"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            (format, pipeline)
+        })
+        .collect()
 }
 impl RendererSuper for VelloRenderer {
     type Error = VelloError;
@@ -1273,10 +1339,13 @@ impl Renderer for VelloRenderer {
     }
     fn cleanup_texture_cache(&mut self) -> Result<(), VelloError> {
         self.imports.retain(|_, v| v.strong_count() > 0);
+        self.effects.prune_idle_scratch();
         Ok(())
     }
     fn invalidate_caches(&mut self) -> Result<(), VelloError> {
         self.imports.clear();
+        self.effects.clear_scratch();
+        self.depth_cache.clear();
         Ok(())
     }
 }
@@ -1675,8 +1744,16 @@ impl VelloFrame<'_, '_> {
             // Smithay's unrestricted source rectangle / clamp-to-edge semantics using
             // the existing fixed GPU resampler for crops crossing either boundary.
             self.flush()?;
-            let sampled =
-                effects::resample_texture(self.renderer, texture, src, dst, transform, nearest)?;
+            let target_format = self.target.texture().format();
+            let sampled = effects::resample_texture(
+                self.renderer,
+                texture,
+                src,
+                dst,
+                transform,
+                nearest,
+                target_format,
+            )?;
             return self.draw_texture(
                 &sampled,
                 Rectangle::from_size(sampled.size().to_f64()),
@@ -2517,5 +2594,61 @@ mod tests {
             "completed semaphores must be reaped without leaking"
         );
         assert_eq!(pixels(&mut renderer, &target)[0], [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn depth_texture_cache_reuses_and_bounds_entries() {
+        let mut renderer = VelloRenderer::new_headless().unwrap();
+        assert_eq!(renderer.depth_cache.len(), 0);
+
+        // Multiple render passes at the same target size reuse a single cached depth view.
+        let mut t1 = renderer
+            .create_texture(Fourcc::Abgr8888, (32, 24).into())
+            .unwrap();
+        for _ in 0..3 {
+            let mut fb = renderer.bind(&mut t1).unwrap();
+            let mut frame = renderer
+                .render(&mut fb, (32, 24).into(), Transform::Normal)
+                .unwrap();
+            let full = Rectangle::from_size((32, 24).into());
+            frame.clear(Color32F::BLACK, &[full]).unwrap();
+            frame
+                .draw_solid(full, &[full], Color32F::new(0., 0., 1., 1.))
+                .unwrap();
+            frame.finish().unwrap().wait().unwrap();
+        }
+        assert_eq!(renderer.depth_cache.len(), 1);
+        assert_eq!(renderer.depth_cache[0].0, (32, 24));
+
+        // Rendering more distinct sizes than MAX_DEPTH_CACHE keeps the cache bounded and LRU-ordered.
+        let sizes = [(16, 16), (20, 20), (24, 24), (28, 28), (36, 36)];
+        for (w, h) in sizes {
+            let mut target = renderer
+                .create_texture(Fourcc::Abgr8888, (w, h).into())
+                .unwrap();
+            let mut fb = renderer.bind(&mut target).unwrap();
+            let mut frame = renderer
+                .render(&mut fb, (w, h).into(), Transform::Normal)
+                .unwrap();
+            frame
+                .clear(Color32F::BLACK, &[Rectangle::from_size((w, h).into())])
+                .unwrap();
+            frame.finish().unwrap().wait().unwrap();
+        }
+        assert_eq!(renderer.depth_cache.len(), MAX_DEPTH_CACHE);
+        let cached_keys: Vec<_> = renderer.depth_cache.iter().map(|(k, _)| *k).collect();
+        assert_eq!(cached_keys, vec![(20, 20), (24, 24), (28, 28), (36, 36)]);
+
+        // Reusing an older cached size promotes it to MRU (back).
+        let view = renderer.depth_texture_view(&RenderSize {
+            width: 20,
+            height: 20,
+        });
+        drop(view);
+        let cached_keys: Vec<_> = renderer.depth_cache.iter().map(|(k, _)| *k).collect();
+        assert_eq!(cached_keys, vec![(24, 24), (28, 28), (36, 36), (20, 20)]);
+
+        renderer.invalidate_caches().unwrap();
+        assert!(renderer.depth_cache.is_empty());
     }
 }

@@ -1,4 +1,8 @@
 //! Vello scene effects and backend-private color/resize/postprocess passes.
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use smithay::backend::renderer::{Color32F, Texture as _};
 use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
 use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
@@ -24,10 +28,138 @@ struct Params {
     flags: [f32; 4],
 }
 
+/// Maximum number of transient effect/scratch textures kept in the pool.
+pub(crate) const MAX_SCRATCH_TEXTURES: usize = 6;
+/// Idle scratch textures older than this are dropped during housekeeping.
+const SCRATCH_IDLE_TTL: Duration = Duration::from_secs(5);
+
+pub(crate) const EFFECT_FORMATS: &[wgpu::TextureFormat] = &[
+    wgpu::TextureFormat::Rgba16Float,
+    wgpu::TextureFormat::Bgra8Unorm,
+    wgpu::TextureFormat::Rgba8Unorm,
+    wgpu::TextureFormat::Rgb10a2Unorm,
+];
+
+struct ScratchEntry {
+    key: (u32, u32, wgpu::TextureFormat),
+    texture: VelloTexture,
+    last_used: u64,
+    last_used_at: Instant,
+}
+
+/// Bounded LRU pool of transient GPU scratch textures keyed by `(width, height, format)`.
+///
+/// Entries are only reused when `Arc::strong_count == 1` (the pool is the sole owner, meaning
+/// no `VelloFrame`, capture table, or caller still holds a reference).
+#[derive(Default)]
+pub(crate) struct ScratchPool {
+    entries: Vec<ScratchEntry>,
+    tick: u64,
+}
+
+impl ScratchPool {
+    pub(crate) fn acquire(&mut self, key: (u32, u32, wgpu::TextureFormat)) -> Option<VelloTexture> {
+        let now = Instant::now();
+        self.prune_idle_at(now, SCRATCH_IDLE_TTL);
+        self.tick += 1;
+        // Prefer the most-recently-used idle matching texture so cold sizes age out via LRU.
+        let idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.key == key && Arc::strong_count(&e.texture.0) == 1)
+            .max_by_key(|(_, e)| e.last_used)
+            .map(|(i, _)| i)?;
+        let entry = &mut self.entries[idx];
+        entry.last_used = self.tick;
+        entry.last_used_at = now;
+        Some(entry.texture.clone())
+    }
+
+    pub(crate) fn insert(&mut self, key: (u32, u32, wgpu::TextureFormat), texture: VelloTexture) {
+        let now = Instant::now();
+        self.prune_idle_at(now, SCRATCH_IDLE_TTL);
+        self.tick += 1;
+        while self.entries.len() >= MAX_SCRATCH_TEXTURES {
+            // Prefer evicting the least-recently-used idle entry; fall back to oldest overall
+            // (its caller still keeps the underlying Arc alive).
+            let evict = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| Arc::strong_count(&e.texture.0) == 1)
+                .min_by_key(|(_, e)| e.last_used)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used)
+                })
+                .map(|(i, _)| i);
+            match evict {
+                Some(i) => {
+                    self.entries.swap_remove(i);
+                }
+                None => break,
+            }
+        }
+        self.entries.push(ScratchEntry {
+            key,
+            texture,
+            last_used: self.tick,
+            last_used_at: now,
+        });
+    }
+
+    pub(crate) fn prune_idle(&mut self) {
+        self.prune_idle_at(Instant::now(), SCRATCH_IDLE_TTL);
+    }
+
+    fn prune_idle_at(&mut self, now: Instant, ttl: Duration) {
+        self.entries.retain(|e| {
+            Arc::strong_count(&e.texture.0) > 1
+                || now.saturating_duration_since(e.last_used_at) < ttl
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Selects the intermediate texture format for fixed effect passes.
+///
+/// Uses 4 B/px (`Bgra8Unorm`, `Rgba8Unorm`, or `Rgb10a2Unorm` for opaque 10-bit SDR) instead of
+/// 8 B/px `Rgba16Float` whenever HDR PQ is not active, cutting transient bandwidth & VRAM in half.
+pub(crate) fn effect_format(
+    target_format: wgpu::TextureFormat,
+    blend: Option<BlendParams>,
+    opaque: bool,
+) -> wgpu::TextureFormat {
+    if matches!(blend, Some(BlendParams::HdrPq { .. }))
+        || target_format == wgpu::TextureFormat::Rgba16Float
+    {
+        return wgpu::TextureFormat::Rgba16Float;
+    }
+    if target_format == wgpu::TextureFormat::Rgb10a2Unorm && opaque {
+        return wgpu::TextureFormat::Rgb10a2Unorm;
+    }
+    if target_format == wgpu::TextureFormat::Rgba8Unorm {
+        return wgpu::TextureFormat::Rgba8Unorm;
+    }
+    wgpu::TextureFormat::Bgra8Unorm
+}
+
 /// Backend-private fixed passes, not a user shader compiler.
 pub struct Effects {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    scratch: ScratchPool,
 }
 impl Effects {
     pub fn new(device: &wgpu::Device) -> Self {
@@ -57,32 +189,65 @@ impl Effects {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("niri Vello effects"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { layout, pipeline }
+        let pipelines = EFFECT_FORMATS
+            .iter()
+            .map(|&format| {
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("niri Vello effects"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vertex"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fragment"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                (format, pipeline)
+            })
+            .collect();
+        Self {
+            layout,
+            pipelines,
+            scratch: ScratchPool::default(),
+        }
+    }
+
+    pub(crate) fn acquire_scratch(
+        &mut self,
+        key: (u32, u32, wgpu::TextureFormat),
+    ) -> Option<VelloTexture> {
+        self.scratch.acquire(key)
+    }
+
+    pub(crate) fn insert_scratch(
+        &mut self,
+        key: (u32, u32, wgpu::TextureFormat),
+        texture: VelloTexture,
+    ) {
+        self.scratch.insert(key, texture);
+    }
+
+    pub(crate) fn prune_idle_scratch(&mut self) {
+        self.scratch.prune_idle();
+    }
+
+    pub(crate) fn clear_scratch(&mut self) {
+        self.scratch.clear();
     }
 
     // Inputs and output must be renderer-owned resident textures. Foreign images are
@@ -96,6 +261,10 @@ impl Effects {
         output: &VelloTexture,
         params: &Params,
     ) {
+        let pipeline = self
+            .pipelines
+            .get(&output.texture().format())
+            .expect("Vello effects pipeline pre-created for output format");
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Vello effect parameters"),
             contents: bytemuck::bytes_of(params),
@@ -133,7 +302,7 @@ impl Effects {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &binding, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -253,11 +422,19 @@ fn process(
     src: &VelloTexture,
     next: &VelloTexture,
     params: &Params,
+    format: wgpu::TextureFormat,
 ) -> Result<VelloTexture, VelloError> {
+    let same = src.same_id(next);
     let src = renderer.resident_texture(src)?;
-    let next = renderer.resident_texture(next)?;
-    let output = renderer
-        .create_effect_texture((params.output[0] as i32, params.output[1] as i32).into())?;
+    let next = if same {
+        src.clone()
+    } else {
+        renderer.resident_texture(next)?
+    };
+    let output = renderer.acquire_effect_texture(
+        (params.output[0] as i32, params.output[1] as i32).into(),
+        format,
+    )?;
     renderer.submit(
         &[src.clone(), next.clone(), output.clone()],
         |renderer, encoder| {
@@ -278,22 +455,27 @@ pub(crate) fn resample_texture(
     dst: Rectangle<i32, Physical>,
     transform: Transform,
     nearest: bool,
+    target_format: wgpu::TextureFormat,
 ) -> Result<VelloTexture, VelloError> {
     let mut params = base_params((dst.size.w, dst.size.h).into(), None);
     params.input = mat4(super::texture_matrix(texture, src, dst, transform));
     if nearest {
         params.flags[3] = -1.;
     }
-    process(renderer, texture, texture, &params)
+    let format = effect_format(target_format, None, texture.force_opaque());
+    process(renderer, texture, texture, &params, format)
 }
 
 fn render_native(
     renderer: &mut VelloRenderer,
     scene: &Scene,
     bindings: &TextureBindings,
+    format: wgpu::TextureFormat,
 ) -> Result<VelloTexture, VelloError> {
-    let output =
-        renderer.create_effect_texture((scene.width() as i32, scene.height() as i32).into())?;
+    let output = renderer.acquire_effect_texture(
+        (scene.width() as i32, scene.height() as i32).into(),
+        format,
+    )?;
     let _ = renderer.render_scene(
         scene,
         bindings,
@@ -307,6 +489,7 @@ fn clip_image(
     texture: &VelloTexture,
     path: Option<BezPath>,
     fade: Option<(Affine, [f32; 4])>,
+    format: wgpu::TextureFormat,
 ) -> Result<VelloTexture, VelloError> {
     let texture = renderer.resident_texture(texture)?;
     let size = texture.size();
@@ -332,7 +515,7 @@ fn clip_image(
         scene.pop_layer();
     }
     scene.pop_layer();
-    render_native(renderer, &scene, &bindings)
+    render_native(renderer, &scene, &bindings, format)
 }
 
 /// Draw an image with independent source encoding and an optional fixed effect.
@@ -353,19 +536,8 @@ pub fn draw_texture(
         return frame.draw_texture(texture, src, dst, damage, opaque, transform, alpha);
     }
     let uv = super::texture_matrix(texture, src, dst, transform);
-    let mut params = base_params((dst.size.w, dst.size.h).into(), None);
-    params.input = mat4(uv);
-    if frame.image_nearest(src, dst, transform) {
-        params.flags[3] = -1.;
-    }
-    if let Some(TextureEffect::Postprocess(postprocess)) = options.effect {
-        params.effect = [0., postprocess.saturation, postprocess.noise, 2.];
-        params.background = postprocess.background;
-        params.flags[0] = dst.loc.x as f32;
-        params.flags[1] = dst.loc.y as f32;
-    }
-    let renderer = frame.renderer_mut()?;
-    let mut output = process(renderer, texture, texture, &params)?;
+    let nearest = frame.image_nearest(src, dst, transform);
+    let target_format = frame.target_texture().texture().format();
     let clip = match options.effect {
         Some(TextureEffect::Clip(clip)) => Some(clip),
         Some(TextureEffect::Postprocess(postprocess)) => Some(postprocess.clip),
@@ -386,12 +558,34 @@ pub fn draw_texture(
         }
         _ => None,
     };
-    if path.is_some() || fade.is_some() {
-        output = clip_image(renderer, &output, path, fade)?;
+    let needs_clip = path.is_some() || fade.is_some();
+
+    // Fuse UV/transform + color-space conversion into a single pass whenever no clip/fade
+    // pass follows (the common `wide-gamut-p3` sRGB->Display P3 compositing path).
+    let fused_blend = if needs_clip { None } else { blend };
+    let mut params = base_params((dst.size.w, dst.size.h).into(), fused_blend);
+    params.input = mat4(uv);
+    if nearest {
+        params.flags[3] = -1.;
     }
-    if blend.is_some() {
-        params = base_params(output.size(), blend);
-        output = process(renderer, &output, &output, &params)?;
+    if let Some(TextureEffect::Postprocess(postprocess)) = options.effect {
+        params.effect = [0., postprocess.saturation, postprocess.noise, 2.];
+        params.background = postprocess.background;
+        params.flags[0] = dst.loc.x as f32;
+        params.flags[1] = dst.loc.y as f32;
+    }
+    let output_opaque = texture.force_opaque() && options.effect.is_none() && !needs_clip;
+    let first_format = effect_format(target_format, blend, output_opaque);
+
+    let renderer = frame.renderer_mut()?;
+    let mut output = process(renderer, texture, texture, &params, first_format)?;
+    if needs_clip {
+        let clip_format = effect_format(target_format, blend, false);
+        output = clip_image(renderer, &output, path, fade, clip_format)?;
+        if blend.is_some() {
+            let blend_params = base_params(output.size(), blend);
+            output = process(renderer, &output, &output, &blend_params, clip_format)?;
+        }
     }
     frame.draw_texture(
         &output,
@@ -422,7 +616,8 @@ pub fn blur(
     ));
     image(&mut scene, &mut bindings, &src, Affine::IDENTITY);
     scene.pop_layer();
-    render_native(renderer, &scene, &bindings)
+    let format = effect_format(src.texture().format(), None, false);
+    render_native(renderer, &scene, &bindings, format)
 }
 
 /// Snapshot the already-painted backdrop, with the same destination clamping as drawing.
@@ -470,8 +665,10 @@ pub fn capture(
             physical.height() as f32 / source_size.h as f32,
         )),
     );
+    let target_format = target.texture().format();
+    let capture_format = effect_format(target_format, frame.blend(), false);
     let renderer = frame.renderer_mut()?;
-    let output = process(renderer, &target, &target, &params)?;
+    let output = process(renderer, &target, &target, &params, capture_format)?;
     Ok(Some(if let Some(params) = blur_params {
         blur(renderer, &output, params)?
     } else {
@@ -489,9 +686,12 @@ pub fn draw_paint(
     alpha: f32,
 ) -> Result<(), VelloError> {
     let blend = frame.blend();
+    let target_format = frame.target_texture().texture().format();
+    let intermediate_format = effect_format(target_format, blend, false);
     let input = glam::Mat3::from_translation(glam::vec2(src.loc.x as f32, src.loc.y as f32))
         * glam::Mat3::from_scale(glam::vec2(src.size.w as f32, src.size.h as f32));
     let renderer = frame.renderer_mut()?;
+    let mut needs_blend = blend.is_some();
     let mut output = match paint {
         Paint::Resize {
             params,
@@ -499,12 +699,13 @@ pub fn draw_paint(
             next,
         } => {
             let geo = glam::Mat3::from_cols_array(&params.input_to_geometry) * input;
-            let mut pass = base_params((dst.size.w, dst.size.h).into(), None);
+            let fused_blend = if params.clip_to_geometry { None } else { blend };
+            let mut pass = base_params((dst.size.w, dst.size.h).into(), fused_blend);
             pass.input = mat4(geo);
             pass.previous = mat4(glam::Mat3::from_cols_array(&params.previous_from_geometry));
             pass.next = mat4(glam::Mat3::from_cols_array(&params.next_from_geometry));
             pass.effect = [params.progress, 1., 0., 1.];
-            let mut output = process(renderer, previous, next, &pass)?;
+            let mut output = process(renderer, previous, next, &pass, intermediate_format)?;
             if params.clip_to_geometry {
                 let size = params.geometry_size;
                 let geo_to_dst =
@@ -516,7 +717,10 @@ pub fn draw_paint(
                     &output,
                     Some(affine(geo_to_dst) * rounded(size, params.radii)),
                     None,
+                    intermediate_format,
                 )?;
+            } else {
+                needs_blend = false;
             }
             output
         }
@@ -571,7 +775,7 @@ pub fn draw_paint(
             );
             scene.set_transform(affine(geo_to_dst));
             scene.fill_path(&path);
-            render_native(renderer, &scene, &TextureBindings::new())?
+            render_native(renderer, &scene, &TextureBindings::new(), intermediate_format)?
         }
         Paint::Shadow(params) => {
             let mut scene = Scene::new(dst.size.w as u16, dst.size.h as u16);
@@ -604,12 +808,12 @@ pub fn draw_paint(
             if params.window.is_some() {
                 scene.pop_layer();
             }
-            render_native(renderer, &scene, &TextureBindings::new())?
+            render_native(renderer, &scene, &TextureBindings::new(), intermediate_format)?
         }
     };
-    if blend.is_some() {
+    if needs_blend {
         let params = base_params(output.size(), blend);
-        output = process(renderer, &output, &output, &params)?;
+        output = process(renderer, &output, &output, &params, intermediate_format)?;
     }
     frame.draw_texture(
         &output,
@@ -1032,5 +1236,172 @@ mod tests {
         let half = srgb_to_p3(Color32F::new(0.5, 0.5, 0.5, 0.5));
         assert!((half.r() - 0.5).abs() < 0.001, "got {}", half.r());
         assert_eq!(half.a(), 0.5);
+    }
+
+    #[test]
+    fn effect_format_selects_4bpp_for_sdr_and_p3() {
+        assert_eq!(
+            effect_format(wgpu::TextureFormat::Bgra8Unorm, None, false),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            effect_format(
+                wgpu::TextureFormat::Bgra8Unorm,
+                Some(BlendParams::DisplayP3),
+                false
+            ),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            effect_format(
+                wgpu::TextureFormat::Rgba8Unorm,
+                Some(BlendParams::DisplayP3),
+                true
+            ),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        // 10-bit SDR/P3 uses Rgb10a2Unorm for opaque sources and Bgra8Unorm when alpha matters.
+        assert_eq!(
+            effect_format(
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                Some(BlendParams::DisplayP3),
+                true
+            ),
+            wgpu::TextureFormat::Rgb10a2Unorm
+        );
+        assert_eq!(
+            effect_format(
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                Some(BlendParams::DisplayP3),
+                false
+            ),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        // HDR PQ always stays in Rgba16Float.
+        assert_eq!(
+            effect_format(
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                Some(BlendParams::HdrPq {
+                    ref_lum_scale: 0.0203
+                }),
+                true
+            ),
+            wgpu::TextureFormat::Rgba16Float
+        );
+    }
+
+    #[test]
+    fn scratch_pool_reuses_idle_textures_and_bounds_capacity() {
+        let Ok(mut renderer) = new_headless_renderer() else {
+            eprintln!("no Vulkan renderer available, skipping");
+            return;
+        };
+        let fmt = wgpu::TextureFormat::Bgra8Unorm;
+        let t1 = renderer
+            .acquire_effect_texture((16, 16).into(), fmt)
+            .unwrap();
+        assert_eq!(renderer.effects.scratch.len(), 1);
+        // While t1 is still held by caller, a second acquire must allocate a distinct texture.
+        let t2 = renderer
+            .acquire_effect_texture((16, 16).into(), fmt)
+            .unwrap();
+        assert!(!t1.same_id(&t2), "in-use scratch texture must not alias");
+        assert_eq!(renderer.effects.scratch.len(), 2);
+
+        // Dropping t1 returns its refcount to 1 so the pool reuses it on the next acquire.
+        let t1_copy_id = t1.clone();
+        drop(t1);
+        drop(t1_copy_id);
+        let t3 = renderer
+            .acquire_effect_texture((16, 16).into(), fmt)
+            .unwrap();
+        assert!(!t3.same_id(&t2));
+        assert_eq!(
+            renderer.effects.scratch.len(),
+            2,
+            "idle scratch texture must be reused without growing the pool"
+        );
+        drop(t2);
+        drop(t3);
+
+        // Filling beyond MAX_SCRATCH_TEXTURES must keep the pool bounded.
+        for i in 1..=(MAX_SCRATCH_TEXTURES + 4) {
+            let tex = renderer
+                .acquire_effect_texture((i as i32 * 8, 8).into(), fmt)
+                .unwrap();
+            drop(tex);
+        }
+        assert_eq!(renderer.effects.scratch.len(), MAX_SCRATCH_TEXTURES);
+        renderer.effects.clear_scratch();
+        assert_eq!(renderer.effects.scratch.len(), 0);
+    }
+
+    #[test]
+    fn draw_texture_display_p3_fuses_single_pass_and_dedups_resident() {
+        use smithay::backend::renderer::{Bind as _, Frame as _, Offscreen as _, Renderer as _};
+        let Ok(mut renderer) = new_headless_renderer() else {
+            eprintln!("no Vulkan renderer available, skipping");
+            return;
+        };
+        // Xbgr8888 has force_opaque() == true, so resident_texture() executes a GPU pass.
+        let source = renderer
+            .import_memory(&[255, 0, 0, 0], Fourcc::Xbgr8888, (1, 1).into(), false)
+            .unwrap();
+        let mut target = renderer
+            .create_buffer(Fourcc::Abgr8888, (4, 4).into())
+            .unwrap();
+        renderer.set_blend(Some(BlendParams::DisplayP3));
+        renderer.effects.clear_scratch();
+        renderer.reset_submission_count();
+        {
+            let mut fb = renderer.bind(&mut target).unwrap();
+            let mut frame = renderer
+                .render(&mut fb, (4, 4).into(), Transform::Normal)
+                .unwrap();
+            let dst = Rectangle::from_size((4, 4).into());
+            draw_texture(
+                &mut frame,
+                &source,
+                Rectangle::from_size((1., 1.).into()),
+                dst,
+                &[dst],
+                &[],
+                Transform::Normal,
+                1.,
+                TextureOptions::default(),
+            )
+            .unwrap();
+            frame.finish().unwrap().wait().unwrap();
+        }
+        // Expect 3 submissions total:
+        // 1) single resident_texture normalization (deduped for src == next),
+        // 2) single fused UV + Display P3 effect pass (no second pass),
+        // 3) final VelloFrame flush.
+        assert_eq!(
+            renderer.submission_count(),
+            3,
+            "expected deduped resident_texture + fused P3 pass + frame flush"
+        );
+        // Verify exact Display P3 gamut-mapped red output.
+        let p = pixel(&mut renderer, &target, 0, 0);
+        let expected = srgb_to_p3(Color32F::new(1., 0., 0., 1.)).components();
+        for (got, exp) in p[..3]
+            .iter()
+            .zip(expected[..3].iter().map(|c| (c * 255.).round() as u8))
+        {
+            assert!(
+                got.abs_diff(exp) <= 2,
+                "fused DisplayP3 pixel {p:?} vs expected {exp}"
+            );
+        }
+        assert_eq!(p[3], 255);
+        // Scratch pool reused and did not allocate Rgba16Float intermediates for SDR Display P3.
+        assert!(renderer.effects.scratch.len() <= 2);
+        assert!(renderer
+            .effects
+            .scratch
+            .entries
+            .iter()
+            .all(|e| e.key.2 != wgpu::TextureFormat::Rgba16Float));
     }
 }

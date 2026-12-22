@@ -26,7 +26,7 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::{DrmNode, NodeType};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::element::RenderElementStates;
-use smithay::backend::renderer::ImportDma as _;
+use smithay::backend::renderer::{ImportDma as _, Renderer as _};
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
@@ -1295,6 +1295,9 @@ impl Tty {
             if let Some(surface) = self.find_surface(output_ref) {
                 surface.current_elements = pending.elements;
             }
+            if let Err(err) = self.renderer.cleanup_texture_cache() {
+                warn!("error cleaning up texture cache: {err}");
+            }
             if let Some(mut feedback) = pending.feedback {
                 let refresh = match refresh_interval {
                     Some(refresh) => {
@@ -1607,6 +1610,9 @@ impl Tty {
         // Nothing changed on screen, so no vblank will come for this frame. Fall back to the
         // estimated vblank timer like an in-process no-damage render would.
         self.pending_frames.remove(&frame);
+        if let Err(err) = self.renderer.cleanup_texture_cache() {
+            warn!("error cleaning up texture cache: {err}");
+        }
         if let Some(surface) = self.find_surface(output_ref) {
             drop(surface.vblank_frame.take());
         }
