@@ -31,7 +31,7 @@ use vmd::VmdClient;
 use drv_ui::sctk::reexports::calloop::channel::{self, Sender};
 use drv_ui::sctk::reexports::calloop::generic::Generic;
 use drv_ui::sctk::reexports::calloop::timer::{TimeoutAction, Timer};
-use drv_ui::sctk::reexports::calloop::{Interest, Mode, PostAction};
+use drv_ui::sctk::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use drv_ui::sctk::seat::keyboard::{KeyEvent, Keysym};
 use drv_ui::sctk::session_lock::{
     SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
@@ -60,6 +60,7 @@ const NOTE_HEIGHT: u32 = 84;
 const NOTE_MARGIN: i32 = 12;
 const NOTES_SHOWN: usize = 5;
 const NOTE_TTL: Duration = Duration::from_secs(8);
+const GRANT_TIMEOUT: Duration = Duration::from_secs(10);
 const ROW: f64 = 28.;
 const PAD: f64 = 16.;
 
@@ -79,7 +80,7 @@ struct Lock {
     message: String,
     /// Waiting for the compositor to finish us after a correct PIN.
     granted: bool,
-    granted_ticks: u32,
+    granted_until: Option<Instant>,
     /// Our connection to drv-authd.
     auth: OwnedFd,
 }
@@ -254,6 +255,9 @@ struct App {
     queue: VecDeque<Pending>,
     dialog: Option<Dialog>,
     notes: Notes,
+    loop_handle: LoopHandle<'static, App>,
+    qh: QueueHandle<App>,
+    timer_token: Option<RegistrationToken>,
 }
 
 impl App {
@@ -359,7 +363,9 @@ impl App {
         match reply {
             Ok(drv_auth::Response::Granted) => {
                 self.lock.granted = true;
+                self.lock.granted_until = Some(Instant::now() + GRANT_TIMEOUT);
                 self.lock.message.clear();
+                self.reschedule_timer();
             }
             Ok(drv_auth::Response::Denied { retry_after_ms }) => {
                 self.lock.message = if retry_after_ms == 0 {
@@ -792,12 +798,14 @@ impl App {
                     drv_os::say!("drv-shell: to {}: {err}", c.app);
                 }
                 self.show_notes(qh);
+                self.reschedule_timer();
             }
             Event::Close { conn, id } => {
                 let Some(c) = self.notes.conns.get(&conn) else { return };
                 let app = c.app.clone();
                 self.notes.list.retain(|n| !(n.id == id && n.app == app));
                 self.show_notes(qh);
+                self.reschedule_timer();
             }
         }
     }
@@ -863,8 +871,42 @@ impl App {
         }
     }
 
-    /// Every second: notes past their time go; a grant the compositor never finished is
-    /// taken back.
+    fn next_deadline(&self) -> Option<Instant> {
+        let mut next = self.lock.granted_until;
+        for note in &self.notes.list {
+            next = Some(match next {
+                Some(cur) => cur.min(note.until),
+                None => note.until,
+            });
+        }
+        next
+    }
+
+    /// Arms a single one-shot timer for the earliest notification expiry or unlock-grant timeout,
+    /// or disarms completely when neither is active (0 Hz idle wakeups).
+    fn reschedule_timer(&mut self) {
+        if let Some(token) = self.timer_token.take() {
+            self.loop_handle.remove(token);
+        }
+        let Some(deadline) = self.next_deadline() else {
+            return;
+        };
+        let delay = deadline.saturating_duration_since(Instant::now());
+        match self.loop_handle.insert_source(
+            Timer::from_duration(delay),
+            |_, _, app: &mut App| {
+                app.timer_token = None;
+                let qh = app.qh.clone();
+                app.tick(&qh);
+                TimeoutAction::Drop
+            },
+        ) {
+            Ok(token) => self.timer_token = Some(token),
+            Err(err) => drv_os::say!("drv-shell: timer: {err}"),
+        }
+    }
+
+    /// Fires at the exact deadline of an expiring notification or pending unlock grant.
     fn tick(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         let before = self.notes.list.len();
@@ -872,16 +914,14 @@ impl App {
         if self.notes.list.len() != before {
             self.show_notes(qh);
         }
-        if self.lock.granted {
-            self.lock.granted_ticks += 1;
-            if self.lock.granted_ticks > 10 {
-                drv_os::say!("drv-shell: no finish after grant");
-                self.lock.granted = false;
-                self.lock.granted_ticks = 0;
-                self.lock.message = "Unlock did not go through, try again".to_owned();
-                self.draw_lock_all();
-            }
+        if self.lock.granted && self.lock.granted_until.is_some_and(|until| now >= until) {
+            drv_os::say!("drv-shell: no finish after grant");
+            self.lock.granted = false;
+            self.lock.granted_until = None;
+            self.lock.message = "Unlock did not go through, try again".to_owned();
+            self.draw_lock_all();
         }
+        self.reschedule_timer();
     }
 }
 
@@ -1008,7 +1048,8 @@ impl SessionLockHandler for App {
         self.forget_pin();
         self.lock.message.clear();
         self.lock.granted = false;
-        self.lock.granted_ticks = 0;
+        self.lock.granted_until = None;
+        self.reschedule_timer();
         self.relock(qh);
         self.next(qh);
         self.show_notes(qh);
@@ -1334,6 +1375,7 @@ fn serve_ctl(
     let mut peers: HashMap<(String, String), OwnedFd> = HashMap::new();
     loop {
         match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::ReloadConfig, _))) => {}
             Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
                 if peer.is_empty() || app.is_empty() {
                     drv_os::say!("drv-shell: ignoring attach with empty peer or app");
@@ -1523,7 +1565,7 @@ fn run() -> Result<(), String> {
             pin: Vec::new(),
             message: String::new(),
             granted: false,
-            granted_ticks: 0,
+            granted_until: None,
             auth,
         },
         ui,
@@ -1547,6 +1589,9 @@ fn run() -> Result<(), String> {
             layer: None,
             size: (0, 0),
         },
+        loop_handle: event_loop.handle(),
+        qh: qh.clone(),
+        timer_token: None,
     };
     app.relock(&qh);
 
@@ -1612,14 +1657,6 @@ fn run() -> Result<(), String> {
             }
         })
         .map_err(|e| format!("event loop: {e}"))?;
-    let tick_qh = qh.clone();
-    event_loop
-        .handle()
-        .insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, app: &mut App| {
-            app.tick(&tick_qh);
-            TimeoutAction::ToDuration(Duration::from_secs(1))
-        })
-        .map_err(|e| format!("timer: {e}"))?;
 
     let vmd_for_ctl = app.menu.vmd.clone();
     std::thread::spawn(move || {

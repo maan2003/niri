@@ -845,7 +845,7 @@ impl DrmState {
             .elements
             .update(frame_rec.generation, &frame_rec.nodes);
         let id_map = surface.elements.id_map();
-        let storages = scene::node_storages(&exec.tables.borrow(), &frame_rec.nodes, blend);
+        let storages = scene::node_storages(&mut exec.tables.borrow_mut(), &frame_rec.nodes, blend);
         // smithay wants elements top to bottom; the core sends bottom to top.
         let elements =
             scene::scene_elements(&surface.elements, &frame_rec.nodes, &storages, &exec.tables);

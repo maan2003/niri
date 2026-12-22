@@ -519,6 +519,74 @@ fn drv_ctl_attach_connect_cap_and_detach_with_zero_sockets() {
 }
 
 #[test]
+fn drv_ctl_reload_config_reloads_without_dropping_clients() {
+    use std::os::fd::AsRawFd as _;
+    use std::time::Instant;
+    use drv_policy::cap::{self, ControlMsg, PeerCaps, SockKind};
+    use niri_config::ConfigPath;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "niri-drv2-reload-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&tmp, "layout { gaps 4; }\n").unwrap();
+
+    let (drv_ctl, niri_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    let mut f = Fixture::without_policy(Config::default());
+    let config_path = ConfigPath::Explicit(tmp.clone());
+    crate::utils::watcher::setup(f.niri_state(), &config_path, Vec::new());
+    f.niri().start_drv_ctl(niri_ctl).unwrap();
+
+    // Attach a Wayland client via capability FD before reloading.
+    let (srv_cap, cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Attach {
+            peer: "app-1".to_owned(),
+            app: "app".to_owned(),
+            role: "wayland".to_owned(),
+            caps: PeerCaps::default(),
+        },
+        &[srv_cap.as_raw_fd()],
+    )
+    .unwrap();
+    drop(srv_cap);
+    f.dispatch();
+
+    let stream = UnixStream::from(cap::connect_cap(cli_cap.as_raw_fd(), SockKind::Stream).unwrap());
+    let client_id = f.attach_client_stream(stream);
+
+    // Update the config file and send ControlMsg::ReloadConfig over DRV_CTL_FD.
+    std::fs::write(&tmp, "layout { gaps 24; }\n").unwrap();
+    cap::send_control(drv_ctl.as_raw_fd(), &ControlMsg::ReloadConfig, &[]).unwrap();
+
+    // Wait briefly for the background watcher thread to parse and send the reloaded config.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        f.dispatch();
+        if (f.niri().config.borrow().layout.gaps - 24.0).abs() < 0.01 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        (f.niri().config.borrow().layout.gaps - 24.0).abs() < 0.01,
+        "ControlMsg::ReloadConfig must reload config file (got gaps={})",
+        f.niri().config.borrow().layout.gaps
+    );
+
+    // Existing Wayland client and capability listener remain connected and functional.
+    assert!(f.niri().drv2_vm_listeners.contains_key("app-1"));
+    f.roundtrip(client_id);
+
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
 fn spawn_routes_over_drv_cap_launcher_fd_when_set() {
     use std::os::fd::AsRawFd as _;
     use drv_policy::cap::{self, SockKind};

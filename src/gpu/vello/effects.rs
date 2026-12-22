@@ -294,7 +294,7 @@ fn render_native(
 ) -> Result<VelloTexture, VelloError> {
     let output =
         renderer.create_effect_texture((scene.width() as i32, scene.height() as i32).into())?;
-    renderer.render_scene(
+    let _ = renderer.render_scene(
         scene,
         bindings,
         &output,

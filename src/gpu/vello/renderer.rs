@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use ash::vk;
 macro_rules! ensure { ($condition:expr, $($args:tt)*) => { if !$condition { return Err(anyhow::anyhow!($($args)*).into()); } }; }
 use glam::{Mat3, Vec3};
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
@@ -167,6 +169,11 @@ struct Rasterizer {
 pub(crate) struct VelloRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// `VK_KHR_external_semaphore_fd` loader when the Vulkan driver supports `SYNC_FD`
+    /// semaphore import/export (used for non-blocking GPU-to-GPU and KMS synchronization).
+    ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    /// Wait/signal semaphores awaiting GPU completion before `vkDestroySemaphore`.
+    pending_semaphores: VecDeque<dmabuf::PendingSemaphores>,
     context: ContextId<VelloTexture>,
     node: Option<DrmNode>,
     sample_formats: FormatSet,
@@ -249,28 +256,42 @@ impl VelloRenderer {
             },
             ..Default::default()
         };
-        let (device, queue) = if node.is_some() {
+        let supports_sync_fd = dmabuf::supports_sync_fd(&adapter);
+        let (device, queue) = if node.is_some() || supports_sync_fd {
             let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }
                 .context("not a Vulkan adapter")?;
-            let extensions = unsafe {
-                hal.shared_instance()
-                    .raw_instance()
-                    .enumerate_device_extension_properties(hal.raw_physical_device())
+            if node.is_some() {
+                let extensions = unsafe {
+                    hal.shared_instance()
+                        .raw_instance()
+                        .enumerate_device_extension_properties(hal.raw_physical_device())
+                }
+                .context("querying Vulkan device extensions")?;
+                ensure!(
+                    extensions.iter().any(|extension| unsafe {
+                        std::ffi::CStr::from_ptr(extension.extension_name.as_ptr())
+                    } == ash::ext::queue_family_foreign::NAME),
+                    "Vulkan adapter lacks FOREIGN queue-family ownership"
+                );
             }
-            .context("querying Vulkan device extensions")?;
-            ensure!(
-                extensions.iter().any(|extension| unsafe {
-                    std::ffi::CStr::from_ptr(extension.extension_name.as_ptr())
-                } == ash::ext::queue_family_foreign::NAME),
-                "Vulkan adapter lacks FOREIGN queue-family ownership"
-            );
+            let need_foreign = node.is_some();
             let open = unsafe {
                 hal.open_with_callback(
                     features,
                     &desc.required_limits,
                     &desc.memory_hints,
-                    Some(Box::new(|args| {
-                        args.extensions.push(ash::ext::queue_family_foreign::NAME);
+                    Some(Box::new(move |args| {
+                        if need_foreign {
+                            args.extensions.push(ash::ext::queue_family_foreign::NAME);
+                        }
+                        if supports_sync_fd
+                            && !args
+                                .extensions
+                                .contains(&ash::khr::external_semaphore_fd::NAME)
+                        {
+                            args.extensions
+                                .push(ash::khr::external_semaphore_fd::NAME);
+                        }
                     })),
                 )
             }
@@ -280,6 +301,16 @@ impl VelloRenderer {
         } else {
             pollster::block_on(adapter.request_device(&desc))
                 .context("creating Vello Vulkan device")?
+        };
+        let ext_sem_fd = if supports_sync_fd {
+            unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.map(|hal| {
+                ash::khr::external_semaphore_fd::Device::new(
+                    hal.shared_instance().raw_instance(),
+                    hal.raw_device(),
+                )
+            })
+        } else {
+            None
         };
         let sample_formats = if node.is_some() {
             dmabuf::formats(&adapter, false)
@@ -297,6 +328,8 @@ impl VelloRenderer {
         let mut renderer = Self {
             device,
             queue,
+            ext_sem_fd,
+            pending_semaphores: VecDeque::new(),
             context: ContextId::new(),
             node,
             sample_formats,
@@ -332,7 +365,7 @@ impl VelloRenderer {
         // Warm each native target pipeline and the opaque import-normalization pass.
         for format in [Fourcc::Argb8888, Fourcc::Abgr2101010] {
             let target = renderer.create_texture(format, (1, 1).into())?;
-            renderer.render_scene(
+            let _ = renderer.render_scene(
                 &Scene::new(1, 1),
                 &TextureBindings::new(),
                 &target,
@@ -342,7 +375,7 @@ impl VelloRenderer {
         let opaque =
             renderer.import_memory(&[1, 2, 3, 0], Fourcc::Xbgr8888, (1, 1).into(), false)?;
         let normalized = renderer.resident_texture(&opaque)?;
-        renderer.render_scene(
+        let _ = renderer.render_scene(
             &Scene::new(1, 1),
             &TextureBindings::new(),
             &normalized,
@@ -514,6 +547,27 @@ impl VelloRenderer {
         self.imports.insert(key, Arc::downgrade(&texture.0));
         Ok(texture)
     }
+    /// Destroys Vulkan semaphores whose submissions have already completed on the GPU.
+    fn reap_semaphores(&mut self) {
+        if self.pending_semaphores.is_empty() {
+            return;
+        }
+        let Some(hal) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+            self.pending_semaphores.clear();
+            return;
+        };
+        let raw = hal.raw_device();
+        while let Some(front) = self.pending_semaphores.front() {
+            if !dmabuf::is_fd_signaled(front.fence_fd.as_raw_fd()) {
+                break;
+            }
+            let finished = self.pending_semaphores.pop_front().unwrap();
+            for sem in finished.semaphores {
+                unsafe { raw.destroy_semaphore(sem, None) };
+            }
+        }
+    }
+
     /// All imported image use, including copies and private shader passes, goes through this API.
     /// `encode` may submit atlas/resident uploads, but must not itself submit work using imported
     /// images.
@@ -522,8 +576,27 @@ impl VelloRenderer {
         textures: &[VelloTexture],
         encode: impl FnOnce(&mut Self, &mut wgpu::CommandEncoder) -> Result<(), VelloError>,
     ) -> Result<(), VelloError> {
+        self.submit_with_sync(textures, false, encode).map(|_| ())
+    }
+
+    /// Like [`Self::submit`], returning an exportable [`SyncPoint`] when `VK_KHR_external_semaphore_fd`
+    /// is available so callers (such as `DrmCompositor`) can synchronize asynchronously on the GPU.
+    pub(crate) fn submit_sync(
+        &mut self,
+        textures: &[VelloTexture],
+        encode: impl FnOnce(&mut Self, &mut wgpu::CommandEncoder) -> Result<(), VelloError>,
+    ) -> Result<SyncPoint, VelloError> {
+        self.submit_with_sync(textures, true, encode)
+    }
+
+    fn submit_with_sync(
+        &mut self,
+        textures: &[VelloTexture],
+        export_sync: bool,
+        encode: impl FnOnce(&mut Self, &mut wgpu::CommandEncoder) -> Result<(), VelloError>,
+    ) -> Result<SyncPoint, VelloError> {
         let start = Instant::now();
-        let result = self.submit_inner(textures, encode);
+        let result = self.submit_inner(textures, export_sync, encode);
         self.metrics.record(start.elapsed(), result.is_err());
         if let Err(error) = &result {
             tracing::warn!(%error, "Vello submission failed");
@@ -571,8 +644,10 @@ impl VelloRenderer {
     fn submit_inner(
         &mut self,
         textures: &[VelloTexture],
+        export_sync: bool,
         encode: impl FnOnce(&mut Self, &mut wgpu::CommandEncoder) -> Result<(), VelloError>,
-    ) -> Result<(), VelloError> {
+    ) -> Result<SyncPoint, VelloError> {
+        self.reap_semaphores();
         let mut textures = textures.to_vec();
         textures.sort_by_key(|t| t.0.id.0);
         textures.dedup_by_key(|t| t.0.id.0);
@@ -590,11 +665,12 @@ impl VelloRenderer {
             }
         }
         let start = Instant::now();
-        let bracket = dmabuf::bracket(&self.device, &textures);
+        let bracket = dmabuf::bracket(&self.device, self.ext_sem_fd.as_ref(), &textures);
         self.metrics.acquire.record(start.elapsed());
-        let bracket = bracket?;
+        let (bracket, wait_semaphores) = bracket?;
+        let has_imported = bracket.is_some();
         let errors = scopes(&self.device);
-        let result = (|| {
+        let result = (|| -> Result<SyncPoint, VelloError> {
             let encode_start = Instant::now();
             let mut encoder = self
                 .device
@@ -604,10 +680,176 @@ impl VelloRenderer {
             let encoded = encode(self, &mut encoder);
             if let Err(error) = encoded {
                 self.metrics.encode.record(encode_start.elapsed());
+                if !wait_semaphores.is_empty() {
+                    if let Some(hal) = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() } {
+                        for sem in wait_semaphores {
+                            unsafe { hal.raw_device().destroy_semaphore(sem, None) };
+                        }
+                    }
+                }
                 return Err(error);
             }
             dmabuf::restore(&mut encoder, &textures);
             let main = encoder.finish();
+
+            // Non-blocking Vulkan SYNC_FD path: stage wait semaphores (from imported DMA-bufs)
+            // and an exportable signal semaphore directly on the wgpu Vulkan queue, then export
+            // the sync_file FD into Smithay's SyncPoint without blocking the CPU.
+            if let Some(ext_sem_fd) = self.ext_sem_fd.as_ref() {
+                let need_signal = export_sync || has_imported || !wait_semaphores.is_empty();
+                let signal_sem = if need_signal {
+                    let hal_dev = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                        .context("not a Vulkan device")?;
+                    match dmabuf::create_export_semaphore(hal_dev.raw_device()) {
+                        Ok(sem) => Some(sem),
+                        Err(err) => {
+                            for sem in wait_semaphores {
+                                unsafe { hal_dev.raw_device().destroy_semaphore(sem, None) };
+                            }
+                            return Err(err.into());
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if !wait_semaphores.is_empty() || signal_sem.is_some() {
+                    let hal_queue = unsafe { self.queue.as_hal::<wgpu::hal::api::Vulkan>() }
+                        .context("not a Vulkan queue")?;
+                    for &sem in &wait_semaphores {
+                        hal_queue.add_wait_semaphore(
+                            sem,
+                            None,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                        );
+                    }
+                    if let Some(sem) = signal_sem {
+                        hal_queue.add_signal_semaphore(sem, None);
+                    }
+                }
+
+                let _submission = if let Some((acquire, release)) = bracket {
+                    self.queue.submit([acquire, main, release])
+                } else {
+                    self.queue.submit([main])
+                };
+                self.metrics.encode.record(encode_start.elapsed());
+
+                let wait_start = Instant::now();
+                let mut sync_point = SyncPoint::signaled();
+                if let Some(sig) = signal_sem {
+                    // Verify wgpu actually dispatched the Vulkan submit (validation errors can
+                    // abort before vkQueueSubmit, leaving staged semaphores unconsumed).
+                    let signal_unconsumed = {
+                        let hal_queue = unsafe { self.queue.as_hal::<wgpu::hal::api::Vulkan>() }
+                            .context("not a Vulkan queue")?;
+                        for &sem in &wait_semaphores {
+                            let _ = hal_queue.remove_wait_semaphore(sem);
+                        }
+                        hal_queue.remove_signal_semaphore(sig)
+                    };
+                    if signal_unconsumed {
+                        if let Some(hal_dev) =
+                            unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                        {
+                            for sem in wait_semaphores {
+                                unsafe { hal_dev.raw_device().destroy_semaphore(sem, None) };
+                            }
+                            unsafe { hal_dev.raw_device().destroy_semaphore(sig, None) };
+                        }
+                    } else {
+                        let mut all_sems = wait_semaphores;
+                        all_sems.push(sig);
+                        match dmabuf::export_semaphore_fd(ext_sem_fd, sig) {
+                            Ok(Some(sync_fd)) => {
+                                // Attach the write fence to rendered DMA-bufs so implicit-sync
+                                // consumers synchronize on the GPU too.
+                                for texture in &textures {
+                                    if let Some(imported) =
+                                        texture.0.imported.as_ref().filter(|i| i.render)
+                                    {
+                                        if let Err(err) = dmabuf::import_sync_file(
+                                            &imported.dmabuf,
+                                            sync_fd.as_raw_fd(),
+                                        ) {
+                                            if !matches!(
+                                                err.raw_os_error(),
+                                                Some(
+                                                    libc::ENOTTY
+                                                        | libc::ENOSYS
+                                                        | libc::EOPNOTSUPP
+                                                )
+                                            ) {
+                                                tracing::debug!(
+                                                    "DMA_BUF_IOCTL_IMPORT_SYNC_FILE failed: {err}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Ok(track_fd) = sync_fd.try_clone() {
+                                    self.pending_semaphores.push_back(dmabuf::PendingSemaphores {
+                                        fence_fd: track_fd,
+                                        semaphores: all_sems,
+                                    });
+                                } else {
+                                    // Fallback if dup fails: wait synchronously before destroying.
+                                    let _ = dmabuf::wait_fd(sync_fd.as_raw_fd(), 30_000);
+                                    if let Some(hal_dev) =
+                                        unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                                    {
+                                        for sem in all_sems {
+                                            unsafe {
+                                                hal_dev.raw_device().destroy_semaphore(sem, None)
+                                            };
+                                        }
+                                    }
+                                }
+                                sync_point = SyncPoint::from(dmabuf::SyncFileFence::new(sync_fd));
+                            }
+                            Ok(None) => {
+                                // Per Vulkan SYNC_FD spec, fd == -1 means the signal semaphore is
+                                // already signaled (GPU work finished before export).
+                                if let Some(hal_dev) =
+                                    unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                                {
+                                    for sem in all_sems {
+                                        unsafe {
+                                            hal_dev.raw_device().destroy_semaphore(sem, None)
+                                        };
+                                    }
+                                }
+                                sync_point = SyncPoint::signaled();
+                            }
+                            Err(err) => {
+                                // Export failed after submit: wait on queue before destroying sems.
+                                let _ = self.device.poll(wgpu::PollType::Wait {
+                                    submission_index: None,
+                                    timeout: Some(Duration::from_secs(30)),
+                                });
+                                if let Some(hal_dev) =
+                                    unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                                {
+                                    for sem in all_sems {
+                                        unsafe {
+                                            hal_dev.raw_device().destroy_semaphore(sem, None)
+                                        };
+                                    }
+                                }
+                                return Err(err.into());
+                            }
+                        }
+                    }
+                }
+                // Non-blocking poll lets wgpu reclaim finished command/staging buffers without
+                // stalling the CPU on the current frame's GPU work.
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                self.metrics.fence.record(wait_start.elapsed());
+                return Ok(sync_point);
+            }
+
+            // Fallback path when VK_KHR_external_semaphore_fd (SYNC_FD) is unavailable:
+            // wait synchronously on the submission before returning a signaled SyncPoint.
             let submission = if let Some((acquire, release)) = bracket {
                 self.queue.submit([acquire, main, release])
             } else {
@@ -621,7 +863,7 @@ impl VelloRenderer {
             });
             self.metrics.fence.record(wait_start.elapsed());
             waited.context("waiting for Vello submission")?;
-            Ok(())
+            Ok(SyncPoint::signaled())
         })();
         check_scopes(errors)?;
         self.imports.retain(|_, texture| texture.strong_count() > 0);
@@ -633,7 +875,7 @@ impl VelloRenderer {
         bindings: &TextureBindings,
         target: &VelloTexture,
         init: TargetInit<'_>,
-    ) -> Result<(), VelloError> {
+    ) -> Result<SyncPoint, VelloError> {
         self.render_scene_with_textures(scene, bindings, target, init, &[])
     }
     fn render_scene_with_textures(
@@ -643,7 +885,7 @@ impl VelloRenderer {
         target: &VelloTexture,
         init: TargetInit<'_>,
         inputs: &[VelloTexture],
-    ) -> Result<(), VelloError> {
+    ) -> Result<SyncPoint, VelloError> {
         ensure!(
             !inputs.iter().any(|input| input.0.id == target.0.id
                 || input
@@ -656,7 +898,7 @@ impl VelloRenderer {
         );
         let mut textures = inputs.to_vec();
         textures.push(target.clone());
-        self.submit(&textures, |renderer, encoder| {
+        self.submit_sync(&textures, |renderer, encoder| {
             let render_size = RenderSize {
                 width: target.width() as u16,
                 height: target.height() as u16,
@@ -743,7 +985,7 @@ impl VelloRenderer {
                     }
                 }
             }
-            self.render_scene(
+            let _ = self.render_scene(
                 &scene,
                 &TextureBindings::new(),
                 &target,
@@ -886,6 +1128,27 @@ impl VelloRenderer {
         self.update_memory(texture, &data, region)
     }
 }
+impl Drop for VelloRenderer {
+    fn drop(&mut self) {
+        if self.pending_semaphores.is_empty() {
+            return;
+        }
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(5)),
+        });
+        if let Some(hal) = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() } {
+            let raw = hal.raw_device();
+            for pending in self.pending_semaphores.drain(..) {
+                let _ = dmabuf::wait_fd(pending.fence_fd.as_raw_fd(), 5_000);
+                for sem in pending.semaphores {
+                    unsafe { raw.destroy_semaphore(sem, None) };
+                }
+            }
+        }
+    }
+}
+
 /// Caller validates each row's readable range; no source references are formed.
 unsafe fn copy_rows(src: *const u8, stride: usize, row_bytes: usize, rows: usize) -> Vec<u8> {
     let mut bytes = vec![0; row_bytes * rows];
@@ -996,6 +1259,8 @@ impl Renderer for VelloRenderer {
             scene,
             bindings: TextureBindings::new(),
             inputs: Vec::new(),
+            dirty: false,
+            last_sync: SyncPoint::signaled(),
             size,
             transform,
             blend,
@@ -1205,7 +1470,8 @@ impl ExportMem for VelloRenderer {
                 texture.width() as f64,
                 texture.height() as f64,
             ));
-            self.render_scene_with_textures(
+            // Next copy_texture runs on the same Vulkan queue and waits via map_async.
+            let _ = self.render_scene_with_textures(
                 &scene,
                 &bindings,
                 &converted,
@@ -1310,6 +1576,8 @@ pub(crate) struct VelloFrame<'frame, 'buffer> {
     scene: Scene,
     bindings: TextureBindings,
     inputs: Vec<VelloTexture>,
+    dirty: bool,
+    last_sync: SyncPoint,
     size: Size<i32, Physical>,
     transform: Transform,
     blend: Option<BlendParams>,
@@ -1351,17 +1619,22 @@ impl VelloFrame<'_, '_> {
         texture.0.id
     }
     pub fn flush(&mut self) -> Result<(), VelloError> {
-        self.renderer.render_scene_with_textures(
+        if !self.dirty {
+            return Ok(());
+        }
+        let sync = self.renderer.render_scene_with_textures(
             &self.scene,
             &self.bindings,
             &self.target,
             TargetInit::SrcOver,
             &self.inputs,
         )?;
+        self.last_sync = sync;
         self.scene = Scene::new(self.target.width() as u16, self.target.height() as u16);
         self.scene.set_transform(self.root_transform());
         self.bindings = TextureBindings::new();
         self.inputs.clear();
+        self.dirty = false;
         Ok(())
     }
     pub fn renderer_mut(&mut self) -> Result<&mut VelloRenderer, VelloError> {
@@ -1463,6 +1736,7 @@ impl VelloFrame<'_, '_> {
                     .push_clip_rect(&rect_f64(Rectangle::new(dst.loc + rect.loc, rect.size)));
                 self.scene.fill_rect(&rect_f64(dst));
                 self.scene.pop_clip();
+                self.dirty = true;
             }
         }
         self.scene.reset_paint_transform();
@@ -1487,7 +1761,7 @@ impl Frame for VelloFrame<'_, '_> {
     }
     fn finish(mut self) -> Result<SyncPoint, VelloError> {
         self.flush()?;
-        Ok(SyncPoint::signaled())
+        Ok(self.last_sync)
     }
     fn clear(
         &mut self,
@@ -1497,7 +1771,6 @@ impl Frame for VelloFrame<'_, '_> {
         if at.is_empty() {
             return Ok(());
         }
-        self.flush()?;
         let root = self.root_transform();
         let bounds = Rect::new(
             0.,
@@ -1513,8 +1786,12 @@ impl Frame for VelloFrame<'_, '_> {
                     .then(|| RectU16::new(r.x0 as u16, r.y0 as u16, r.x1 as u16, r.y1 as u16))
             })
             .collect();
+        if rects.is_empty() {
+            return Ok(());
+        }
+        self.flush()?;
         let scene = Scene::new(self.target.width() as u16, self.target.height() as u16);
-        self.renderer.render_scene(
+        self.last_sync = self.renderer.render_scene(
             &scene,
             &TextureBindings::new(),
             &self.target,
@@ -1522,7 +1799,8 @@ impl Frame for VelloFrame<'_, '_> {
                 color: straight(effects::blend(color, self.blend)),
                 rects: &rects,
             }),
-        )
+        )?;
+        Ok(())
     }
     fn draw_solid(
         &mut self,
@@ -1540,6 +1818,7 @@ impl Frame for VelloFrame<'_, '_> {
                     .push_clip_rect(&rect_f64(Rectangle::new(dst.loc + rect.loc, rect.size)));
                 self.scene.fill_rect(&rect_f64(dst));
                 self.scene.pop_clip();
+                self.dirty = true;
             }
         }
         Ok(())
@@ -2174,5 +2453,69 @@ mod tests {
             [128, 0, 0, 255],
             "partial HDR clear preserves unaffected target pixels"
         );
+    }
+
+    #[test]
+    fn empty_vello_frame_flush_skips_gpu_submission() {
+        let mut renderer = VelloRenderer::new_headless().unwrap();
+        let mut target = renderer
+            .create_texture(Fourcc::Abgr8888, (16, 16).into())
+            .unwrap();
+        renderer.metrics = SubmissionMetrics::default();
+        {
+            let mut fb = renderer.bind(&mut target).unwrap();
+            let mut frame = renderer
+                .render(&mut fb, (16, 16).into(), Transform::Normal)
+                .unwrap();
+            frame.flush().unwrap();
+            // Empty damage rect must also leave the frame clean.
+            frame
+                .draw_solid(
+                    Rectangle::from_size((16, 16).into()),
+                    &[],
+                    Color32F::new(1., 0., 0., 1.),
+                )
+                .unwrap();
+            let sync = frame.finish().unwrap();
+            assert!(sync.is_reached());
+        }
+        assert_eq!(
+            renderer.metrics.count, 0,
+            "empty VelloFrame flush/finish must not submit GPU work"
+        );
+    }
+
+    #[test]
+    fn non_empty_vello_frame_returns_usable_sync_point_and_reaps_semaphores() {
+        let mut renderer = VelloRenderer::new_headless().unwrap();
+        let has_sync_fd = renderer.ext_sem_fd.is_some();
+        let mut target = renderer
+            .create_texture(Fourcc::Abgr8888, (16, 16).into())
+            .unwrap();
+        for _ in 0..4 {
+            let mut fb = renderer.bind(&mut target).unwrap();
+            let mut frame = renderer
+                .render(&mut fb, (16, 16).into(), Transform::Normal)
+                .unwrap();
+            frame
+                .draw_solid(
+                    Rectangle::from_size((16, 16).into()),
+                    &[Rectangle::from_size((16, 16).into())],
+                    Color32F::new(0., 1., 0., 1.),
+                )
+                .unwrap();
+            let sync = frame.finish().unwrap();
+            if has_sync_fd && !sync.is_reached() {
+                assert!(sync.is_exportable(), "unsignaled SYNC_FD SyncPoint must be exportable");
+                assert!(sync.export().is_some(), "export() must return a dup sync_file fd");
+            }
+            sync.wait().unwrap();
+        }
+        renderer.reap_semaphores();
+        assert!(
+            renderer.pending_semaphores.is_empty(),
+            "completed semaphores must be reaped without leaking"
+        );
+        assert_eq!(pixels(&mut renderer, &target)[0], [0, 255, 0, 255]);
     }
 }

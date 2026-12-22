@@ -539,6 +539,7 @@ fn serve_ctl(ctl_fd: OwnedFd, tx: Sender<Event>) {
     let mut peers: HashMap<String, OwnedFd> = HashMap::new();
     loop {
         match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::ReloadConfig, _))) => {}
             Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
                 if role != "files" {
                     drv_os::say!("drv-files: ignoring attach for peer={peer:?} role={role:?}");

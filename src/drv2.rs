@@ -61,7 +61,8 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 /// Register Ring 0 `drv`'s `DRV_CTL_FD` (`SOCK_SEQPACKET`) on `niri`'s Calloop event loop.
 ///
-/// Receives `ControlMsg::Attach` (with 1 `SCM_RIGHTS` `server_cap_fd` when `role == "wayland"`).
+/// Receives `ControlMsg::Attach` (with 1 `SCM_RIGHTS` `server_cap_fd` when `role == "wayland"`)
+/// and `ControlMsg::ReloadConfig` (reloading the active config file without dropping clients).
 /// Peers detach automatically on kernel FD EOF (`POLLHUP` / `recv == 0`).
 pub fn serve_drv_ctl(
     event_loop: &LoopHandle<'static, State>,
@@ -72,6 +73,16 @@ pub fn serve_drv_ctl(
     let token = event_loop.insert_source(source, |_, ctl_fd, state| {
         loop {
             match cap::recv_control(ctl_fd.as_raw_fd()) {
+                Ok(Some((ControlMsg::ReloadConfig, _fds))) => {
+                    if let Some(watcher) = &state.niri.config_file_watcher {
+                        info!("drv2 ctl: reloading config");
+                        watcher.load_config(None);
+                    } else {
+                        warn!(
+                            "drv2 ctl: reload_config requested but config watcher is not running"
+                        );
+                    }
+                }
                 Ok(Some((
                     ControlMsg::Attach {
                         peer,
@@ -115,6 +126,10 @@ pub fn serve_drv_ctl(
                     return Ok(PostAction::Remove);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    warn!("drv2 ctl: ignoring unrecognized control message: {err}");
+                    continue;
+                }
                 Err(err) => {
                     warn!("drv2 ctl: recv_control error: {err}");
                     state.niri.drv_ctl_token = None;

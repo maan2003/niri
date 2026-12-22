@@ -60,6 +60,7 @@ pub fn serve_cap(
 
     loop {
         match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::ReloadConfig, _))) => {}
             Ok(Some((
                 ControlMsg::Attach {
                     peer,

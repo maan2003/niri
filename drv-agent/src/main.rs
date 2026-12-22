@@ -160,6 +160,7 @@ impl Door {
         let mut peers: HashMap<String, OwnedFd> = HashMap::new();
         loop {
             match cap::recv_control(ctl_fd.as_raw_fd()) {
+                Ok(Some((ControlMsg::ReloadConfig, _))) => {}
                 Ok(Some((
                     ControlMsg::Attach {
                         peer,

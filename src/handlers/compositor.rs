@@ -61,6 +61,18 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
 
+        let has_frame_callbacks = with_states(surface, |states| {
+            !states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .is_empty()
+        });
+        if has_frame_callbacks {
+            self.niri.arm_frame_callback_fallback_timer();
+        }
+
         let mut root_surface = surface.clone();
         while let Some(parent) = get_parent(&root_surface) {
             root_surface = parent;

@@ -621,6 +621,9 @@ impl Tty {
                 niri.notify_activity();
                 niri.monitors_active = true;
                 self.set_monitors_active(true);
+                if niri.has_pending_frame_callbacks() {
+                    niri.arm_frame_callback_fallback_timer();
+                }
                 niri.queue_redraw_all();
             }
         }
@@ -1494,16 +1497,29 @@ impl Tty {
                 cursor_plane: !debug.disable_cursor_plane,
                 skip_cursor_only_updates: debug.skip_cursor_only_updates_during_vrr && vrr,
             };
-            if blend.is_some() {
-                // The cursor and overlay planes are filled without compositor rendering, so
-                // their content would bypass the blend transform; composite them instead.
-                flags.cursor_plane = false;
-                flags.overlay_planes = false;
-                // Fullscreen content already encoded in the blend space may scan out directly;
-                // SDR content must go through the blend shader.
-                if !content_in_blend_space {
-                    flags.primary_scanout = false;
+            match blend {
+                Some(BlendSpace::DisplayP3) => {
+                    // Keep the hardware cursor plane ENABLED under wide-gamut-p3: the GPU process
+                    // pre-converts sRGB cursor MemoryBuffers to Display P3 once on upload/cache,
+                    // avoiding a full Vulkan composite on every pointer motion. Direct primary
+                    // scanout is gated per-node in `scene::node_storage` so Display P3 clients
+                    // can scan out directly while sRGB clients still go through the sRGB->P3
+                    // shader.
+                    flags.overlay_planes = false;
+                    let _ = content_in_blend_space;
                 }
+                Some(BlendSpace::HdrPq { .. }) => {
+                    // The cursor and overlay planes are filled without compositor rendering, so
+                    // their content would bypass the PQ blend transform; composite them instead.
+                    flags.cursor_plane = false;
+                    flags.overlay_planes = false;
+                    // Fullscreen content already encoded in the blend space may scan out directly;
+                    // SDR content must go through the blend shader.
+                    if !content_in_blend_space {
+                        flags.primary_scanout = false;
+                    }
+                }
+                None => {}
             }
             flags
         };

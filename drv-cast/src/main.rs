@@ -678,6 +678,7 @@ fn serve_ctl(ctl_fd: OwnedFd, tx: mpsc::Sender<Event>) {
     let mut peers: HashMap<String, OwnedFd> = HashMap::new();
     loop {
         match cap::recv_control(ctl_fd.as_raw_fd()) {
+            Ok(Some((ControlMsg::ReloadConfig, _))) => {}
             Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
                 if role != "cast" {
                     drv_os::say!("drv-cast: ignoring attach for peer={peer:?} role={role:?}");

@@ -118,7 +118,7 @@ pub(crate) fn scene_elements<'a>(
 }
 
 pub(crate) fn node_storages(
-    tables: &Tables,
+    tables: &mut Tables,
     nodes: &[Node],
     target: Option<BlendParams>,
 ) -> Vec<Option<Storage>> {
@@ -135,7 +135,7 @@ pub enum Storage {
     Memory(MemoryBuffer),
 }
 
-fn node_storage(tables: &Tables, node: &Node, target: Option<BlendParams>) -> Option<Storage> {
+fn node_storage(tables: &mut Tables, node: &Node, target: Option<BlendParams>) -> Option<Storage> {
     let [Op::Texture {
         texture,
         src,
@@ -148,29 +148,48 @@ fn node_storage(tables: &Tables, node: &Node, target: Option<BlendParams>) -> Op
     else {
         return None;
     };
-    // Matching described content and already-composited target content used to be
-    // scoped passthrough draws, which were not eligible for underlying storage.
-    // Nonmatching described content used the same plain-copy path as untagged SDR.
     if !node.capture.is_empty()
         || *alpha != 1.0
         || options.effect.is_some()
         || options.color == SourceColor::Target
-        || (options.color != SourceColor::Srgb
-            && target.is_some()
-            && options.color.conversion_to(target).is_none())
         || *src != node.src
         || *dst != node.geometry
         || *transform != node.transform
     {
         return None;
     }
-    if let Some(dmabuf) = tables.dmabufs.get(texture) {
-        return Some(Storage::Dmabuf(dmabuf.clone()));
+    match options.color.conversion_to(target) {
+        None => {
+            // Content already matches the output blend space (e.g. Display P3 surface on a
+            // wide-gamut-p3 output, HDR surface on an HDR output, or any surface on SDR).
+            if let Some(dmabuf) = tables.dmabufs.get(texture) {
+                return Some(Storage::Dmabuf(dmabuf.clone()));
+            }
+            if let Some(mem) = tables.memory.get(texture) {
+                return Some(Storage::Memory(mem.clone()));
+            }
+            None
+        }
+        Some(BlendParams::DisplayP3)
+            if node.kind == ElementKind::Cursor && options.color == SourceColor::Srgb =>
+        {
+            // Hardware cursor plane under wide-gamut-p3: pre-convert the tiny sRGB cursor
+            // buffer to Display P3 once and cache it so pointer motion never forces a full
+            // Vulkan composite.
+            if let Some(p3) = tables.memory_p3.get(texture) {
+                return Some(Storage::Memory(p3.clone()));
+            }
+            let src_mem = tables.memory.get(texture)?;
+            let p3 = super::cursor::srgb_to_p3_memory_buffer(src_mem)?;
+            tables.memory_p3.insert(*texture, p3.clone());
+            Some(Storage::Memory(p3))
+        }
+        Some(_) => {
+            // Surface requires color-space conversion by the compositor shader and must not
+            // scan out raw onto a DRM plane.
+            None
+        }
     }
-    if let Some(mem) = tables.memory.get(texture) {
-        return Some(Storage::Memory(mem.clone()));
-    }
-    None
 }
 
 /// One core node as a smithay element. Damage and opaque regions come from the core, so the
@@ -343,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_color_eligibility_preserves_matching_passthrough_policy() {
+    fn storage_color_eligibility_matches_target_space_and_converts_p3_cursors() {
         use crate::gpu::protocol::{ClipParams, TextureEffect, TextureOptions};
         let geometry = rect(11, 17, 2, 3);
         let mut node = solid_node(1, geometry, None, [0.; 4]);
@@ -357,19 +376,24 @@ mod tests {
             options: TextureOptions::default(),
         }];
         let mut tables = Tables::default();
+        // Pure sRGB red in ABGR8888 ([R, G, B, A]).
+        let red_pixels = [255, 0, 0, 255].repeat(6);
         tables.memory.insert(
             1,
-            MemoryBuffer::from_slice(&[255; 24], Fourcc::Abgr8888, (2, 3)),
+            MemoryBuffer::from_slice(&red_pixels, Fourcc::Abgr8888, (2, 3)),
         );
+        // Non-cursor surfaces: eligible iff content already matches target color space
+        // (so Display P3 clients can direct-scanout on wide-gamut-p3 while sRGB clients
+        // always composite through the sRGB->P3 shader).
         for (target, eligible) in [
             (None, [true, true, true, false]),
             (
                 Some(BlendParams::HdrPq {
                     ref_lum_scale: 0.0203,
                 }),
-                [true, false, true, false],
+                [false, true, false, false],
             ),
-            (Some(BlendParams::DisplayP3), [true, true, false, false]),
+            (Some(BlendParams::DisplayP3), [false, false, true, false]),
         ] {
             for (color, eligible) in [
                 SourceColor::Srgb,
@@ -385,7 +409,7 @@ mod tests {
                 };
                 options.color = color;
                 assert_eq!(
-                    node_storage(&tables, &node, target).is_some(),
+                    node_storage(&mut tables, &node, target).is_some(),
                     eligible,
                     "source {color:?}, target {target:?}"
                 );
@@ -402,7 +426,7 @@ mod tests {
                 })),
             };
             assert!(
-                node_storage(&tables, &node, target).is_none(),
+                node_storage(&mut tables, &node, target).is_none(),
                 "effects must render"
             );
             let Op::Texture { options, .. } = &mut node.draw[0] else {
@@ -410,6 +434,17 @@ mod tests {
             };
             *options = TextureOptions::default();
         }
+
+        // Cursor surface on wide-gamut-p3: sRGB MemoryBuffer is converted to Display P3 and
+        // cached so hardware cursor plane stays enabled without oversaturation.
+        node.kind = ElementKind::Cursor;
+        let storage = node_storage(&mut tables, &node, Some(BlendParams::DisplayP3))
+            .expect("sRGB cursor must expose P3-converted MemoryBuffer");
+        let Storage::Memory(p3_buf) = storage else {
+            panic!("expected Storage::Memory");
+        };
+        assert_eq!(&p3_buf[..4], &[234, 51, 35, 255]);
+        assert!(tables.memory_p3.contains_key(&1));
     }
 
     /// Frame-space node damage must reach the op clipped and dst-relative: a node that
@@ -439,7 +474,7 @@ mod tests {
                           nodes: Vec<Node>,
                           age: usize| {
             tracks.update(generation, &nodes);
-            let storages = node_storages(&tables.borrow(), &nodes, None);
+            let storages = node_storages(&mut tables.borrow_mut(), &nodes, None);
             let elements = scene_elements(tracks, &nodes, &storages, &tables);
             let mut fb = renderer.bind(texture).unwrap();
             tracker

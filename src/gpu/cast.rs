@@ -1206,11 +1206,11 @@ impl Cast {
             cursor_nodes,
         );
         let (storages, cursor_storages) = {
-            let tables = tables.borrow();
+            let mut tables = tables.borrow_mut();
             (
-                scene::node_storages(&tables, &frame.nodes, frame.blend),
+                scene::node_storages(&mut tables, &frame.nodes, frame.blend),
                 scene::node_storages(
-                    &tables,
+                    &mut tables,
                     cursor_nodes,
                     cursor_frame.as_ref().and_then(|frame| frame.blend),
                 ),

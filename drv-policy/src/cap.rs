@@ -50,6 +50,9 @@ pub enum ControlMsg {
         #[serde(default)]
         caps: PeerCaps,
     },
+    /// Sent to `compositor_ctl` on manifest reload so `niri` reloads its config file
+    /// without dropping Wayland clients or restarting.
+    ReloadConfig,
 }
 
 /// Fine-grained capability metadata attached to a peer FD by Ring 0 `drv`.
@@ -470,5 +473,19 @@ mod tests {
         let (drv_end, srv_end) = unix_pair(SockKind::Seqpacket).unwrap();
         drop(drv_end);
         assert!(recv_control(srv_end.as_raw_fd()).unwrap().is_none());
+    }
+
+    #[test]
+    fn control_reload_config_serde_and_roundtrip() {
+        let json = serde_json::to_string(&ControlMsg::ReloadConfig).unwrap();
+        assert_eq!(json, r#"{"op":"reload_config"}"#);
+        let parsed: ControlMsg = serde_json::from_str(r#"{"op":"reload_config"}"#).unwrap();
+        assert_eq!(parsed, ControlMsg::ReloadConfig);
+
+        let (drv_end, srv_end) = unix_pair(SockKind::Seqpacket).unwrap();
+        send_control(drv_end.as_raw_fd(), &ControlMsg::ReloadConfig, &[]).unwrap();
+        let (got_msg, got_fds) = recv_control(srv_end.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(got_msg, ControlMsg::ReloadConfig);
+        assert!(got_fds.is_empty());
     }
 }

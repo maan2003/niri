@@ -79,7 +79,7 @@ use smithay::wayland::color::management::{
 };
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
-    CompositorState, HookId, SurfaceData, TraversalAction,
+    CompositorState, HookId, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
@@ -495,6 +495,11 @@ pub struct Niri {
     pub sleep_skew: Duration,
     /// A visible idle-inhibiting surface keeps extending the lease.
     pub idle_inhibited: bool,
+    /// On-demand timer firing at the current `lease_until` deadline (disarmed while locked).
+    lease_timer: Option<RegistrationToken>,
+    /// On-demand 1 s fallback frame-callback timer (only armed while at least one surface has
+    /// pending `wl_surface::frame` callbacks).
+    frame_callback_fallback_timer: Option<RegistrationToken>,
     pub auth_link: Option<RegistrationToken>,
     /// What the wire delivered before the event loop ran; `State::new` hands them over.
     /// Peers from the supervisor, installed once the state exists (see [`Self::on_attach`]).
@@ -2979,16 +2984,6 @@ impl Niri {
         #[cfg(feature = "dbus")]
         let a11y = A11y::new(event_loop.clone());
 
-        event_loop
-            .insert_source(
-                Timer::from_duration(Duration::from_secs(1)),
-                |_, _, state| {
-                    state.niri.send_frame_callbacks_on_fallback_timer();
-                    TimeoutAction::ToDuration(Duration::from_secs(1))
-                },
-            )
-            .unwrap();
-
         let socket_name = create_wayland_socket.then(|| {
             let socket_source = ListeningSocketSource::new_auto().unwrap();
             let socket_name = socket_source.socket_name().to_os_string();
@@ -3020,17 +3015,6 @@ impl Niri {
                 }
                 Ok(PostAction::Continue)
             })
-            .unwrap();
-
-        // The lock: expire the lease even while nothing is rendered or typed.
-        event_loop
-            .insert_source(
-                Timer::from_duration(Duration::from_secs(1)),
-                |_, _, state| {
-                    state.niri.check_lease();
-                    TimeoutAction::ToDuration(Duration::from_secs(1))
-                },
-            )
             .unwrap();
 
         event_loop
@@ -3174,6 +3158,8 @@ impl Niri {
             lease_idle_timeout: Duration::from_secs(300),
             sleep_skew: get_boot_time().saturating_sub(get_monotonic_time()),
             idle_inhibited: false,
+            lease_timer: None,
+            frame_callback_fallback_timer: None,
             auth_link: None,
             pending_attachments,
             locked_hint: None,
@@ -3886,6 +3872,9 @@ impl Niri {
         self.monitors_active = true;
         backend.set_monitors_active(true);
 
+        if self.has_pending_frame_callbacks() {
+            self.arm_frame_callback_fallback_timer();
+        }
         self.queue_redraw_all();
     }
 
@@ -5964,6 +5953,111 @@ impl Niri {
         }
     }
 
+    /// Arms the 1 s fallback frame-callback timer if not already armed. Called on surface commit
+    /// when a client requests a `wl_surface::frame` callback so idle compositors do not wake up
+    /// at 1 Hz when no clients are waiting for frame callbacks.
+    pub fn arm_frame_callback_fallback_timer(&mut self) {
+        if self.frame_callback_fallback_timer.is_some()
+            || !self.monitors_active
+            || self.output_state.is_empty()
+        {
+            return;
+        }
+        let token = self
+            .event_loop
+            .insert_source(
+                Timer::from_duration(Duration::from_secs(1)),
+                |_, _, state| {
+                    state.niri.send_frame_callbacks_on_fallback_timer();
+                    if state.niri.monitors_active
+                        && !state.niri.output_state.is_empty()
+                        && state.niri.has_pending_frame_callbacks()
+                    {
+                        TimeoutAction::ToDuration(Duration::from_secs(1))
+                    } else {
+                        state.niri.frame_callback_fallback_timer = None;
+                        TimeoutAction::Drop
+                    }
+                },
+            )
+            .unwrap();
+        self.frame_callback_fallback_timer = Some(token);
+    }
+
+    fn surface_tree_has_pending_frame_callbacks(surface: &WlSurface) -> bool {
+        let has = Cell::new(false);
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| {
+                if has.get() {
+                    TraversalAction::SkipChildren
+                } else {
+                    TraversalAction::DoChildren(())
+                }
+            },
+            |_, states, _| {
+                if !has.get()
+                    && !states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .frame_callbacks
+                        .is_empty()
+                {
+                    has.set(true);
+                }
+            },
+            |_, _, _| true,
+        );
+        has.get()
+    }
+
+    /// Returns whether any tracked surface currently has pending `wl_surface::frame` callbacks.
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        let mut any = false;
+        self.layout.with_windows(|mapped, _, _, _| {
+            if !any {
+                if let Some(toplevel) = mapped.window.toplevel() {
+                    if Self::surface_tree_has_pending_frame_callbacks(toplevel.wl_surface()) {
+                        any = true;
+                    }
+                }
+            }
+        });
+        if any {
+            return true;
+        }
+        for (output, state) in &self.output_state {
+            for surface in layer_map_for_output(output).layers() {
+                if Self::surface_tree_has_pending_frame_callbacks(surface.wl_surface()) {
+                    return true;
+                }
+            }
+            if let Some(surface) = &state.lock_surface {
+                if Self::surface_tree_has_pending_frame_callbacks(surface.wl_surface()) {
+                    return true;
+                }
+            }
+        }
+        if let Some(toplevel) = self.host.shown().and_then(|w| w.toplevel()) {
+            if Self::surface_tree_has_pending_frame_callbacks(toplevel.wl_surface()) {
+                return true;
+            }
+        }
+        if let Some(icon) = &self.dnd_icon {
+            if Self::surface_tree_has_pending_frame_callbacks(&icon.surface) {
+                return true;
+            }
+        }
+        if let CursorImageStatus::Surface(surface) = self.cursor_manager.cursor_image() {
+            if Self::surface_tree_has_pending_frame_callbacks(surface) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn send_frame_callbacks_on_fallback_timer(&mut self) {
         if !self.monitors_active || self.output_state.is_empty() {
             return;
@@ -7172,6 +7266,9 @@ impl Niri {
         }
         info!("locking session");
         self.lease_until = None;
+        if let Some(token) = self.lease_timer.take() {
+            self.event_loop.remove(token);
+        }
         // The person is gone: nothing keeps streaming the screen, the microphone or the
         // camera on their behalf. Same switch as Super+Shift+Escape.
         self.stop_all_casts();
@@ -7198,6 +7295,7 @@ impl Niri {
         info!("unlocked by drv-authd; locking again after {idle_timeout:?} of inactivity");
         self.lease_idle_timeout = idle_timeout;
         self.lease_until = Some(get_boot_time() + idle_timeout);
+        self.arm_lease_timer();
         if let LockState::Locked(lock) = &self.lock_state {
             if lock.is_alive() {
                 lock.finished();
@@ -7213,9 +7311,44 @@ impl Niri {
         }
     }
 
+    /// Arms a one-shot timer for the current `lease_until` deadline (no 1 Hz polling while idle
+    /// or locked). When the timer fires, if `touch_lease` or `idle_inhibited` extended the lease,
+    /// it reschedules directly to the new remaining duration.
+    fn arm_lease_timer(&mut self) {
+        if let Some(token) = self.lease_timer.take() {
+            self.event_loop.remove(token);
+        }
+        let Some(until) = self.lease_until else {
+            return;
+        };
+        if until == Duration::MAX {
+            return;
+        }
+        let delay = until.saturating_sub(get_boot_time());
+        let token = self
+            .event_loop
+            .insert_source(Timer::from_duration(delay), |_, _, state| {
+                state.niri.check_lease();
+                match state.niri.lease_until {
+                    Some(until) if until != Duration::MAX => {
+                        let remaining = until
+                            .saturating_sub(get_boot_time())
+                            .max(Duration::from_millis(1));
+                        TimeoutAction::ToDuration(remaining)
+                    }
+                    _ => {
+                        state.niri.lease_timer = None;
+                        TimeoutAction::Drop
+                    }
+                }
+            })
+            .unwrap();
+        self.lease_timer = Some(token);
+    }
+
     /// The one place an expired lease turns into the locked state: called before every frame
-    /// and every input event, and from the 1 s tick. An idle-inhibited session gets extended
-    /// instead.
+    /// and every input event, and when the on-demand lease deadline timer fires. An
+    /// idle-inhibited session gets extended instead.
     pub fn check_lease(&mut self) {
         let now = get_boot_time();
         // A jump of the boot clock against the monotonic one means we just woke up: locked

@@ -1,5 +1,6 @@
 //! Vulkan DMA-buf interop. Never touch imported textures outside an acquire/submit/release bracket.
-use std::os::fd::AsRawFd;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 use anyhow::{ensure, Context as _};
 use ash::vk;
@@ -7,8 +8,222 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
 use smithay::backend::drm::DrmNode;
+use smithay::backend::renderer::sync::{Fence, Interrupted};
 
 use super::renderer::{VelloError, VelloTexture};
+
+// Linux `<linux/dma-buf.h>` sync_file interop constants (Linux 6.0+).
+const DMA_BUF_SYNC_READ: u32 = 1 << 0;
+const DMA_BUF_SYNC_WRITE: u32 = 1 << 1;
+const DMA_BUF_SYNC_RW: u32 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
+
+#[repr(C)]
+struct DmaBufSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::Ioctl {
+    (((dir) << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::Ioctl
+}
+
+// _IOWR('b', 2, struct dma_buf_export_sync_file)
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::Ioctl =
+    ioc(3, b'b', 2, std::mem::size_of::<DmaBufSyncFile>());
+// _IOW('b', 3, struct dma_buf_import_sync_file)
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::Ioctl =
+    ioc(1, b'b', 3, std::mem::size_of::<DmaBufSyncFile>());
+
+/// Vulkan semaphores kept alive until the exported `sync_file` FD signals submission completion.
+pub(super) struct PendingSemaphores {
+    pub fence_fd: OwnedFd,
+    pub semaphores: Vec<vk::Semaphore>,
+}
+
+/// Exportable [`Fence`] backed by a Linux `sync_file` FD exported from a Vulkan signal semaphore.
+#[derive(Debug)]
+pub(super) struct SyncFileFence {
+    fd: OwnedFd,
+}
+
+impl SyncFileFence {
+    pub(super) fn new(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
+}
+
+pub(super) fn is_fd_signaled(fd: RawFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut poll, 1, 0) };
+    rc > 0 && (poll.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+}
+
+pub(super) fn wait_fd(fd: RawFd, timeout_ms: i32) -> Result<(), Interrupted> {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Interrupted);
+        }
+        if rc == 0 || (poll.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Err(Interrupted);
+        }
+        return Ok(());
+    }
+}
+
+impl Fence for SyncFileFence {
+    fn is_signaled(&self) -> bool {
+        is_fd_signaled(self.fd.as_raw_fd())
+    }
+
+    fn wait(&self) -> Result<(), Interrupted> {
+        wait_fd(self.fd.as_raw_fd(), 30_000)
+    }
+
+    fn is_exportable(&self) -> bool {
+        true
+    }
+
+    fn export(&self) -> Option<OwnedFd> {
+        self.fd.try_clone().ok()
+    }
+}
+
+/// Returns whether the Vulkan physical device supports importing and exporting `SYNC_FD`
+/// binary semaphores (`VK_KHR_external_semaphore_fd`).
+pub(super) fn supports_sync_fd(adapter: &wgpu::Adapter) -> bool {
+    let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    let raw = hal.shared_instance().raw_instance();
+    let phd = hal.raw_physical_device();
+    let Ok(extensions) = (unsafe { raw.enumerate_device_extension_properties(phd) }) else {
+        return false;
+    };
+    let has_ext = extensions.iter().any(|ext| {
+        let name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
+        name == ash::khr::external_semaphore_fd::NAME
+    });
+    if !has_ext {
+        return false;
+    }
+    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let mut props = vk::ExternalSemaphoreProperties::default();
+    unsafe { raw.get_physical_device_external_semaphore_properties(phd, &info, &mut props) };
+    props.external_semaphore_features.contains(
+        vk::ExternalSemaphoreFeatureFlags::IMPORTABLE
+            | vk::ExternalSemaphoreFeatureFlags::EXPORTABLE,
+    )
+}
+
+/// Exports the current implicit fence(s) of a DMA-buf as a `sync_file` FD (Linux 6.0+).
+pub(super) fn export_sync_file(dmabuf: &Dmabuf, writable: bool) -> io::Result<OwnedFd> {
+    let fd = dmabuf
+        .handles()
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing DMA-buf fd"))?;
+    let mut req = DmaBufSyncFile {
+        flags: if writable {
+            DMA_BUF_SYNC_RW
+        } else {
+            DMA_BUF_SYNC_READ
+        },
+        fd: -1,
+    };
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &mut req) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if req.fd < 0 {
+        return Err(io::Error::other("DMA_BUF_IOCTL_EXPORT_SYNC_FILE returned invalid fd"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(req.fd) })
+}
+
+/// Imports a `sync_file` FD as a write fence on a rendered DMA-buf so implicit-sync consumers
+/// (such as legacy KMS or external readers) synchronize on the GPU without CPU stalls.
+pub(super) fn import_sync_file(dmabuf: &Dmabuf, sync_fd: RawFd) -> io::Result<()> {
+    let Some(fd) = dmabuf.handles().next() else {
+        return Ok(());
+    };
+    let req = DmaBufSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: sync_fd,
+    };
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &req) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Creates a binary Vulkan semaphore and imports `sync_fd` into it (temporary `SYNC_FD` payload).
+pub(super) fn import_wait_semaphore(
+    raw_device: &ash::Device,
+    ext_sem_fd: &ash::khr::external_semaphore_fd::Device,
+    sync_fd: OwnedFd,
+) -> anyhow::Result<vk::Semaphore> {
+    let sem = unsafe { raw_device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+        .context("creating DMA-buf wait semaphore")?;
+    let raw_fd = sync_fd.into_raw_fd();
+    let import_info = vk::ImportSemaphoreFdInfoKHR::default()
+        .semaphore(sem)
+        .flags(vk::SemaphoreImportFlags::TEMPORARY)
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+        .fd(raw_fd);
+    if let Err(err) = unsafe { ext_sem_fd.import_semaphore_fd(&import_info) } {
+        // Per Vulkan spec, FD ownership only transfers on success.
+        unsafe {
+            libc::close(raw_fd);
+            raw_device.destroy_semaphore(sem, None);
+        }
+        return Err(anyhow::anyhow!(err).context("importing DMA-buf sync_file into Vulkan semaphore"));
+    }
+    Ok(sem)
+}
+
+/// Creates an exportable binary Vulkan semaphore (`SYNC_FD`) to signal on submission completion.
+pub(super) fn create_export_semaphore(raw_device: &ash::Device) -> anyhow::Result<vk::Semaphore> {
+    let mut export = vk::ExportSemaphoreCreateInfo::default()
+        .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+    unsafe { raw_device.create_semaphore(&info, None) }
+        .context("creating exportable SYNC_FD semaphore")
+}
+
+/// Exports the `SYNC_FD` from a binary semaphore that was just submitted as a signal semaphore.
+///
+/// Per the Vulkan `VK_KHR_external_semaphore_fd` specification for `SYNC_FD`, the driver may
+/// return `fd == -1` when the semaphore is already signaled; this returns `Ok(None)` so callers
+/// treat the submission as already complete (`SyncPoint::signaled()`).
+pub(super) fn export_semaphore_fd(
+    ext_sem_fd: &ash::khr::external_semaphore_fd::Device,
+    semaphore: vk::Semaphore,
+) -> anyhow::Result<Option<OwnedFd>> {
+    let info = vk::SemaphoreGetFdInfoKHR::default()
+        .semaphore(semaphore)
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let raw_fd = unsafe { ext_sem_fd.get_semaphore_fd(&info) }
+        .context("exporting SYNC_FD from Vulkan signal semaphore")?;
+    if raw_fd < 0 {
+        return Ok(None);
+    }
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd) }))
+}
 
 pub(super) const FORMATS: &[(Fourcc, wgpu::TextureFormat)] = &[
     (Fourcc::Argb8888, wgpu::TextureFormat::Bgra8Unorm),
@@ -235,13 +450,18 @@ fn wait(dmabuf: &Dmabuf, writable: bool) -> anyhow::Result<()> {
 }
 
 /// A and Z are raw-only encoders, B is normal wgpu. No resource transitions run after Z.
+///
+/// When `ext_sem_fd` is available, imported DMA-bufs are synchronized asynchronously on the GPU
+/// via `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` + Vulkan external wait semaphores instead of blocking
+/// the CPU in `libc::poll`. Returns `(Some((acquire, release)), wait_semaphores)`.
 pub(super) fn bracket(
     device: &wgpu::Device,
+    ext_sem_fd: Option<&ash::khr::external_semaphore_fd::Device>,
     textures: &[VelloTexture],
-) -> Result<Option<(wgpu::CommandBuffer, wgpu::CommandBuffer)>, VelloError> {
+) -> Result<(Option<(wgpu::CommandBuffer, wgpu::CommandBuffer)>, Vec<vk::Semaphore>), VelloError> {
     let imported: Vec<_> = textures.iter().filter(|t| t.0.imported.is_some()).collect();
     if imported.is_empty() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let hal =
         unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.context("not a Vulkan device")?;
@@ -249,49 +469,81 @@ pub(super) fn bracket(
     let family = hal.queue_family_index();
     let mut acquire = Vec::new();
     let mut release = Vec::new();
-    for texture in imported {
-        let imported = texture.0.imported.as_ref().unwrap();
-        wait(&imported.dmabuf, imported.render)?;
-        let hal_texture = unsafe { texture.texture().as_hal::<wgpu::hal::api::Vulkan>() }
-            .context("not a Vulkan texture")?;
-        let image = unsafe { hal_texture.raw_handle() };
-        let (layout, access) = if imported.render {
-            (
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-            )
-        } else {
-            (
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-            )
-        };
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        acquire.push(
-            vk::ImageMemoryBarrier::default()
-                .image(image)
-                .subresource_range(range)
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(layout)
-                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-                .dst_queue_family_index(family)
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(access),
-        );
-        release.push(
-            vk::ImageMemoryBarrier::default()
-                .image(image)
-                .subresource_range(range)
-                .old_layout(layout)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(family)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-                .src_access_mask(access)
-                .dst_access_mask(vk::AccessFlags::empty()),
-        );
+    let mut wait_semaphores = Vec::new();
+    let build_res: Result<(), VelloError> = (|| {
+        for texture in imported {
+            let imported = texture.0.imported.as_ref().unwrap();
+            if let Some(ext) = ext_sem_fd {
+                match export_sync_file(&imported.dmabuf, imported.render) {
+                    Ok(sync_fd) => {
+                        let sem = import_wait_semaphore(raw, ext, sync_fd)?;
+                        wait_semaphores.push(sem);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOTTY | libc::ENOSYS | libc::EOPNOTSUPP)
+                        ) =>
+                    {
+                        wait(&imported.dmabuf, imported.render)?;
+                    }
+                    Err(err) => {
+                        return Err(
+                            anyhow::Error::from(err).context("exporting DMA-buf sync_file").into()
+                        );
+                    }
+                }
+            } else {
+                wait(&imported.dmabuf, imported.render)?;
+            }
+            let hal_texture = unsafe { texture.texture().as_hal::<wgpu::hal::api::Vulkan>() }
+                .context("not a Vulkan texture")?;
+            let image = unsafe { hal_texture.raw_handle() };
+            let (layout, access) = if imported.render {
+                (
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            } else {
+                (
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            };
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            acquire.push(
+                vk::ImageMemoryBarrier::default()
+                    .image(image)
+                    .subresource_range(range)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .dst_queue_family_index(family)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(access),
+            );
+            release.push(
+                vk::ImageMemoryBarrier::default()
+                    .image(image)
+                    .subresource_range(range)
+                    .old_layout(layout)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(family)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .src_access_mask(access)
+                    .dst_access_mask(vk::AccessFlags::empty()),
+            );
+        }
+        Ok(())
+    })();
+    if let Err(err) = build_res {
+        for sem in wait_semaphores {
+            unsafe { raw.destroy_semaphore(sem, None) };
+        }
+        return Err(err);
     }
     let mut a = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("DMA-buf acquire"),
@@ -324,7 +576,7 @@ pub(super) fn bracket(
             );
         });
     }
-    Ok(Some((a.finish(), z.finish())))
+    Ok((Some((a.finish(), z.finish())), wait_semaphores))
 }
 
 pub(super) fn restore(encoder: &mut wgpu::CommandEncoder, textures: &[VelloTexture]) {

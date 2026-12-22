@@ -36,6 +36,9 @@ pub(crate) struct Tables {
     /// CPU copies of small memory/shm textures (cursor images), so the DRM compositor can put
     /// them on the cursor plane without compositing.
     pub memory: HashMap<TexId, MemoryBuffer>,
+    /// Lazily populated Display P3-converted copies of `memory` entries for hardware cursor
+    /// planes on `wide-gamut-p3` outputs. Invalidated whenever the underlying texture changes.
+    pub memory_p3: HashMap<TexId, MemoryBuffer>,
     pools: ShmPools,
     pub(super) captures: HashMap<u64, VelloTexture>,
 }
@@ -322,6 +325,7 @@ impl Executor {
                     id,
                     MemoryBuffer::from_slice(&img.pixels_rgba, Fourcc::Argb8888, size),
                 );
+                tables.memory_p3.remove(&id);
             }
             tables.textures.insert(id, texture);
             frames.push(CursorFrameDesc {
@@ -469,6 +473,7 @@ fn execute_one(
                 tables
                     .memory
                     .insert(id, MemoryBuffer::from_slice(&data, fourcc, size));
+                tables.memory_p3.remove(&id);
             }
             tables.textures.insert(id, texture);
         }
@@ -496,6 +501,7 @@ fn execute_one(
                     .context("update_memory")?;
                 if let Some(mem) = tables.memory.get_mut(&id) {
                     patch_memory(mem, region, data.as_ptr(), row_len);
+                    tables.memory_p3.remove(&id);
                 }
             }
         }
@@ -546,6 +552,7 @@ fn execute_one(
                             let mut mem = MemoryBuffer::new(fourcc, size);
                             patch_memory(&mut mem, full, base.add(offset_u), stride_u);
                             tables.memory.insert(id, mem);
+                            tables.memory_p3.remove(&id);
                         }
                         tables.textures.insert(id, texture);
                     } else {
@@ -561,6 +568,7 @@ fn execute_one(
                                 .context("update_memory")?;
                             if let Some(mem) = tables.memory.get_mut(&id) {
                                 patch_memory(mem, region, src, stride_u);
+                                tables.memory_p3.remove(&id);
                             }
                         }
                     }
@@ -594,6 +602,7 @@ fn execute_one(
                         tables
                             .memory
                             .insert(id, MemoryBuffer::from_slice(&data, fourcc, size));
+                        tables.memory_p3.remove(&id);
                     }
                     tables.textures.insert(id, texture);
                 } else {
@@ -617,6 +626,7 @@ fn execute_one(
                                 .context("update_memory")?;
                             if let Some(mem) = tables.memory.get_mut(&id) {
                                 patch_memory(mem, region, data.as_ptr(), row_len);
+                                tables.memory_p3.remove(&id);
                             }
                         }
                     }
@@ -636,6 +646,7 @@ fn execute_one(
             tables.textures.remove(&id);
             tables.dmabufs.remove(&id);
             tables.memory.remove(&id);
+            tables.memory_p3.remove(&id);
         }
         Command::DestroyCapture { key } => {
             tables.captures.remove(&key);
