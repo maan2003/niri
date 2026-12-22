@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::io;
+use std::marker::PhantomData;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
@@ -78,8 +80,98 @@ unsafe fn patch_memory(
     }
 }
 
-/// Mappings of client shm pools that are sealed against shrinking. A mapping of such a pool
-/// can never fault, so pixels are uploaded straight from it (one mmap per pool, not per commit).
+/// Linux `<linux/magic.h>` filesystem magic for `dma_buf` anonymous inodes (`dmabuf`).
+const DMA_BUF_MAGIC: u64 = 0x444d_4142;
+
+/// Linux `<linux/dma-buf.h>` `DMA_BUF_IOCTL_SYNC` flags and ioctl definition.
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+const fn ioc_write(ty: u8, nr: u8, size: usize) -> libc::Ioctl {
+    ((1u32 << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::Ioctl
+}
+
+// _IOW('b', 0, struct dma_buf_sync)
+const DMA_BUF_IOCTL_SYNC: libc::Ioctl = ioc_write(b'b', 0, std::mem::size_of::<DmaBufSync>());
+
+fn dma_buf_sync(fd: RawFd, flags: u64) -> io::Result<()> {
+    let sync = DmaBufSync { flags };
+    loop {
+        // SAFETY: `DMA_BUF_IOCTL_SYNC` takes a pointer to `struct dma_buf_sync`.
+        let rc = unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Returns true if `fd` refers to a Linux `dma_buf` object (e.g. host `udmabuf` from
+/// `crosvm`/`rutabaga_gfx`), whose backing size is immutable and therefore SIGBUS-safe to `mmap`.
+fn is_dma_buf_fd(fd: RawFd) -> bool {
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: plain `fstatfs` on an open file descriptor.
+    if unsafe { libc::fstatfs(fd, sfs.as_mut_ptr()) } == 0 {
+        let sfs = unsafe { sfs.assume_init() };
+        return (sfs.f_type as u64) == DMA_BUF_MAGIC;
+    }
+    // Fallback if `fstatfs` is unavailable: probe with a read-only `DMA_BUF_IOCTL_SYNC` pair.
+    if dma_buf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ).is_ok() {
+        let _ = dma_buf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        return true;
+    }
+    false
+}
+
+/// Brackets CPU reads from a `dma_buf` mmap with `DMA_BUF_IOCTL_SYNC` (`START | READ` before
+/// upload, `END | READ` on drop) for cache coherency on non-coherent architectures (ARM64).
+struct DmaBufReadSync<'a> {
+    fd: RawFd,
+    active: bool,
+    _file: PhantomData<&'a File>,
+}
+
+impl<'a> DmaBufReadSync<'a> {
+    fn begin(file: &'a File, is_dma_buf: bool) -> Self {
+        let fd = file.as_raw_fd();
+        let mut active = false;
+        if is_dma_buf {
+            match dma_buf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) {
+                Ok(()) => active = true,
+                Err(err) => warn!("DMA_BUF_IOCTL_SYNC(START|READ) failed: {err}"),
+            }
+        }
+        Self {
+            fd,
+            active,
+            _file: PhantomData,
+        }
+    }
+}
+
+impl Drop for DmaBufReadSync<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Err(err) = dma_buf_sync(self.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) {
+                warn!("DMA_BUF_IOCTL_SYNC(END|READ) failed: {err}");
+            }
+        }
+    }
+}
+
+/// Mappings of client shm pools that cannot shrink (`F_SEAL_SHRINK` memfds and immutable
+/// `dma_buf` FDs). A mapping of such a pool can never SIGBUS, so pixels are uploaded straight
+/// from it (one mmap per pool, not per commit).
 #[derive(Default)]
 pub struct ShmPools {
     pools: HashMap<(u64, u64), PoolMap>,
@@ -87,8 +179,15 @@ pub struct ShmPools {
     tick: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MappedPool {
+    ptr: *const u8,
+    is_dma_buf: bool,
+}
+
 struct PoolMap {
     map: memmap2::MmapRaw,
+    is_dma_buf: bool,
     last_used: u64,
 }
 
@@ -98,7 +197,7 @@ const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 impl ShmPools {
     /// Base pointer of a read-only mapping covering at least `len` bytes of the pool behind
     /// `file`, or `None` if the pool may shrink (caller falls back to `pread`).
-    fn map_sealed(&mut self, file: &File, len: usize) -> Option<*const u8> {
+    fn map_sealed(&mut self, file: &File, len: usize) -> Option<MappedPool> {
         self.map_sealed_with_limits(file, len, MAX_POOL_MAPS, MAX_POOL_BYTES)
     }
 
@@ -108,28 +207,50 @@ impl ShmPools {
         len: usize,
         max_maps: usize,
         max_bytes: usize,
-    ) -> Option<*const u8> {
+    ) -> Option<MappedPool> {
+        let stat = rustix::fs::fstat(file).ok()?;
+        let key = (stat.st_dev as u64, stat.st_ino as u64);
+
+        // Fast path: already verified and cached (while mapped, the kernel holds a file/inode
+        // reference so `(st_dev, st_ino)` cannot be reused).
+        if let Some(pool) = self.pools.get_mut(&key) {
+            if pool.map.len() >= len {
+                self.tick += 1;
+                pool.last_used = self.tick;
+                return Some(MappedPool {
+                    ptr: pool.map.as_ptr(),
+                    is_dma_buf: pool.is_dma_buf,
+                });
+            }
+        }
+
         // SAFETY: plain fcntl on a valid fd.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 {
+        let is_sealed_memfd = seals >= 0 && (seals & libc::F_SEAL_SHRINK) != 0;
+        let is_dma_buf = if is_sealed_memfd {
+            false
+        } else {
+            is_dma_buf_fd(file.as_raw_fd())
+        };
+        if !is_sealed_memfd && !is_dma_buf {
             return None;
         }
-        let stat = rustix::fs::fstat(file).ok()?;
-        let file_len = usize::try_from(stat.st_size).ok()?;
+
+        let mut file_len = usize::try_from(stat.st_size).ok()?;
+        if file_len == 0 && is_dma_buf {
+            // Defensive fallback: query dma_buf size via `lseek(SEEK_END)` if `st_size` was 0.
+            let end = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END) };
+            let _ = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) };
+            file_len = usize::try_from(end).ok()?;
+        }
         if file_len == 0 || len > file_len {
             return None;
         }
-        let key = (stat.st_dev as u64, stat.st_ino as u64);
+
         self.tick += 1;
-        if let Some(pool) = self.pools.get_mut(&key) {
-            if pool.map.len() >= len {
-                pool.last_used = self.tick;
-                return Some(pool.map.as_ptr());
-            }
+        if let Some(old) = self.pools.remove(&key) {
             // The pool grew (allowed by F_SEAL_SHRINK); map it again at the new size.
-            if let Some(old) = self.pools.remove(&key) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.map.len());
-            }
+            self.total_bytes = self.total_bytes.saturating_sub(old.map.len());
         }
         let map = memmap2::MmapOptions::new()
             .len(file_len)
@@ -143,10 +264,11 @@ impl ShmPools {
             key,
             PoolMap {
                 map,
+                is_dma_buf,
                 last_used: self.tick,
             },
         );
-        Some(ptr)
+        Some(MappedPool { ptr, is_dma_buf })
     }
 
     /// Evicts least-recently-used pools until inserting `incoming_len` satisfies both `max_maps`
@@ -568,10 +690,13 @@ fn execute_one(
                     .collect(),
             };
 
-            if let Some(base) = tables.pools.map_sealed(&file, end) {
-                // SAFETY: the pool is sealed against shrinking and the mapping covers `end`
-                // bytes, so every read below stays inside memory that cannot fault. The
-                // client may write concurrently; we only ever copy bytes out.
+            if let Some(mapped) = tables.pools.map_sealed(&file, end) {
+                let _dma_sync = DmaBufReadSync::begin(&file, mapped.is_dma_buf);
+                let base = mapped.ptr;
+                // SAFETY: the pool is sealed against shrinking (or is an immutable dma_buf) and
+                // the mapping covers `end` bytes, so every read below stays inside memory that
+                // cannot SIGBUS. For dma_buf pools, `_dma_sync` brackets CPU reads with
+                // `DMA_BUF_IOCTL_SYNC` (`START | READ` .. `END | READ`) for cache coherency.
                 unsafe {
                     if damage.is_none() {
                         let texture = renderer
@@ -744,6 +869,7 @@ mod tests {
         let p1 = pools
             .map_sealed_with_limits(&f1, page, max_maps, max_bytes)
             .unwrap();
+        assert!(!p1.is_dma_buf);
         let _p2 = pools
             .map_sealed_with_limits(&f2, page, max_maps, max_bytes)
             .unwrap();
@@ -787,6 +913,23 @@ mod tests {
             .is_some());
         assert_eq!(pools.pools.len(), 1);
         assert_eq!(pools.total_bytes, page);
+    }
+
+    #[test]
+    fn shm_pools_rejects_unsealed_non_dmabuf_memfd() {
+        let fd = smithay::reexports::rustix::fs::memfd_create(
+            "shm-pool-unsealed-test",
+            smithay::reexports::rustix::fs::MemfdFlags::empty(),
+        )
+        .expect("memfd_create");
+        smithay::reexports::rustix::fs::ftruncate(&fd, 4096).expect("ftruncate");
+        let file = File::from(fd);
+
+        assert!(!is_dma_buf_fd(file.as_raw_fd()));
+        let mut pools = ShmPools::default();
+        assert!(pools
+            .map_sealed_with_limits(&file, 4096, MAX_POOL_MAPS, MAX_POOL_BYTES)
+            .is_none());
     }
 
     #[test]

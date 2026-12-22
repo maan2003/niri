@@ -132,6 +132,11 @@ impl Channel {
         self.stream.as_fd()
     }
 
+    pub fn set_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)
+    }
+
     pub fn into_fd(self) -> OwnedFd {
         self.stream.into()
     }

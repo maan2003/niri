@@ -28,7 +28,7 @@ use vello_gpu::peniko::{Blob, Extend, FontData, ImageBrush, ImageQuality};
 use vello_gpu::{RenderSize, RenderTargetConfig, Resources, Scene, TargetInit, TextureBindings};
 
 use super::{dmabuf, effects, validate};
-use crate::gpu::protocol::{BlendParams, UiOp, UiScene};
+use crate::gpu::protocol::{BlendParams, UiOp, UiScene, VelloTelemetry};
 
 #[derive(Debug)]
 pub(crate) struct VelloError(anyhow::Error);
@@ -168,6 +168,23 @@ impl SubmissionMetrics {
 /// Maximum number of distinct `(width, height)` depth views cached on `VelloRenderer`.
 const MAX_DEPTH_CACHE: usize = 4;
 
+/// Number of recent submission durations retained for p50/p95/max telemetry.
+const RECENT_SUBMISSION_SAMPLES: usize = 120;
+
+fn percentiles_u64(samples: &VecDeque<u64>) -> (u64, u64, u64) {
+    if samples.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut sorted: Vec<u64> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let len = sorted.len();
+    let pick = |pct: usize| -> u64 {
+        let idx = (len * pct).div_ceil(100).saturating_sub(1).min(len - 1);
+        sorted[idx]
+    };
+    (pick(50), pick(95), sorted[len - 1])
+}
+
 struct Rasterizer {
     renderer: vello_gpu::Renderer,
     resources: Resources,
@@ -190,6 +207,8 @@ pub(crate) struct VelloRenderer {
     depth_cache: Vec<((u16, u16), wgpu::TextureView)>,
     next_texture: u64,
     metrics: SubmissionMetrics,
+    cumulative_metrics: SubmissionMetrics,
+    recent_submission_us: VecDeque<u64>,
     last_metrics: Instant,
     downscale: TextureFilter,
     upscale: TextureFilter,
@@ -347,6 +366,8 @@ impl VelloRenderer {
             depth_cache: Vec::new(),
             next_texture: 1,
             metrics: SubmissionMetrics::default(),
+            cumulative_metrics: SubmissionMetrics::default(),
+            recent_submission_us: VecDeque::with_capacity(RECENT_SUBMISSION_SAMPLES),
             last_metrics: Instant::now(),
             downscale: TextureFilter::Linear,
             upscale: TextureFilter::Linear,
@@ -394,6 +415,8 @@ impl VelloRenderer {
         renderer.effects.clear_scratch();
         renderer.depth_cache.clear();
         renderer.metrics = SubmissionMetrics::default();
+        renderer.cumulative_metrics = SubmissionMetrics::default();
+        renderer.recent_submission_us.clear();
         renderer.last_metrics = Instant::now();
         Ok(renderer)
     }
@@ -416,6 +439,32 @@ impl VelloRenderer {
     }
     pub fn dmabuf_render_formats(&self) -> FormatSet {
         self.render_formats.clone()
+    }
+    pub fn telemetry(&self) -> VelloTelemetry {
+        let m = &self.cumulative_metrics;
+        let total_us = m.total.as_micros() as u64;
+        let avg_us = if m.count > 0 { total_us / m.count } else { 0 };
+        let (p50, p95, recent_max) = percentiles_u64(&self.recent_submission_us);
+        VelloTelemetry {
+            submissions_total: m.count,
+            submission_errors: m.errors,
+            submission_wall_us_total: total_us,
+            submission_wall_us_avg: avg_us,
+            submission_wall_us_p50: p50,
+            submission_wall_us_p95: p95,
+            submission_wall_us_recent_max: recent_max,
+            submission_wall_us_max: m.max.as_micros() as u64,
+            recent_samples: self.recent_submission_us.len() as u32,
+            acquire_us_total: m.acquire.total.as_micros() as u64,
+            acquire_us_max: m.acquire.max.as_micros() as u64,
+            encode_us_total: m.encode.total.as_micros() as u64,
+            encode_us_max: m.encode.max.as_micros() as u64,
+            fence_us_total: m.fence.total.as_micros() as u64,
+            fence_us_max: m.fence.max.as_micros() as u64,
+            ext_sem_fd_enabled: self.ext_sem_fd.is_some(),
+            pending_semaphores: self.pending_semaphores.len() as u32,
+            rasterizers: self.rasterizers.len() as u32,
+        }
     }
     fn rasterizer(&mut self, format: wgpu::TextureFormat) -> &mut Rasterizer {
         self.rasterizers.entry(format).or_insert_with(|| {
@@ -646,7 +695,15 @@ impl VelloRenderer {
     ) -> Result<SyncPoint, VelloError> {
         let start = Instant::now();
         let result = self.submit_inner(textures, export_sync, encode);
-        self.metrics.record(start.elapsed(), result.is_err());
+        let elapsed = start.elapsed();
+        let failed = result.is_err();
+        self.metrics.record(elapsed, failed);
+        self.cumulative_metrics.record(elapsed, failed);
+        if self.recent_submission_us.len() >= RECENT_SUBMISSION_SAMPLES {
+            self.recent_submission_us.pop_front();
+        }
+        self.recent_submission_us
+            .push_back(elapsed.as_micros() as u64);
         if let Err(error) = &result {
             tracing::warn!(%error, "Vello submission failed");
         }
@@ -716,7 +773,9 @@ impl VelloRenderer {
         }
         let start = Instant::now();
         let bracket = dmabuf::bracket(&self.device, self.ext_sem_fd.as_ref(), &textures);
-        self.metrics.acquire.record(start.elapsed());
+        let acquire_elapsed = start.elapsed();
+        self.metrics.acquire.record(acquire_elapsed);
+        self.cumulative_metrics.acquire.record(acquire_elapsed);
         let (bracket, wait_semaphores) = bracket?;
         let has_imported = bracket.is_some();
         let errors = scopes(&self.device);
@@ -729,7 +788,9 @@ impl VelloRenderer {
                 });
             let encoded = encode(self, &mut encoder);
             if let Err(error) = encoded {
-                self.metrics.encode.record(encode_start.elapsed());
+                let encode_elapsed = encode_start.elapsed();
+                self.metrics.encode.record(encode_elapsed);
+                self.cumulative_metrics.encode.record(encode_elapsed);
                 if !wait_semaphores.is_empty() {
                     if let Some(hal) = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() } {
                         for sem in wait_semaphores {
@@ -783,7 +844,9 @@ impl VelloRenderer {
                 } else {
                     self.queue.submit([main])
                 };
-                self.metrics.encode.record(encode_start.elapsed());
+                let encode_elapsed = encode_start.elapsed();
+                self.metrics.encode.record(encode_elapsed);
+                self.cumulative_metrics.encode.record(encode_elapsed);
 
                 let wait_start = Instant::now();
                 let mut sync_point = SyncPoint::signaled();
@@ -894,7 +957,9 @@ impl VelloRenderer {
                 // Non-blocking poll lets wgpu reclaim finished command/staging buffers without
                 // stalling the CPU on the current frame's GPU work.
                 let _ = self.device.poll(wgpu::PollType::Poll);
-                self.metrics.fence.record(wait_start.elapsed());
+                let fence_elapsed = wait_start.elapsed();
+                self.metrics.fence.record(fence_elapsed);
+                self.cumulative_metrics.fence.record(fence_elapsed);
                 return Ok(sync_point);
             }
 
@@ -905,13 +970,17 @@ impl VelloRenderer {
             } else {
                 self.queue.submit([main])
             };
-            self.metrics.encode.record(encode_start.elapsed());
+            let encode_elapsed = encode_start.elapsed();
+            self.metrics.encode.record(encode_elapsed);
+            self.cumulative_metrics.encode.record(encode_elapsed);
             let wait_start = Instant::now();
             let waited = self.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
                 timeout: Some(Duration::from_secs(30)),
             });
-            self.metrics.fence.record(wait_start.elapsed());
+            let fence_elapsed = wait_start.elapsed();
+            self.metrics.fence.record(fence_elapsed);
+            self.cumulative_metrics.fence.record(fence_elapsed);
             waited.context("waiting for Vello submission")?;
             Ok(SyncPoint::signaled())
         })();
@@ -2055,12 +2124,29 @@ mod tests {
         renderer.log_metrics();
         assert_eq!(renderer.metrics.count, 0);
         assert_eq!(renderer.metrics.errors, 0);
+        // Cumulative telemetry must survive the 10s log flush.
+        let telem = renderer.telemetry();
+        assert_eq!(telem.submissions_total, 1);
+        assert_eq!(telem.submission_errors, 1);
+        assert_eq!(telem.recent_samples, 1);
 
         // The periodic path also reports and resets after a successful submission.
         renderer.last_metrics = Instant::now() - Duration::from_secs(10);
         renderer.submit(&[], |_, _| Ok(())).unwrap();
         assert_eq!(renderer.metrics.count, 0);
         assert!(renderer.last_metrics.elapsed() < Duration::from_secs(10));
+        let telem = renderer.telemetry();
+        assert_eq!(telem.submissions_total, 2);
+        assert_eq!(telem.submission_errors, 1);
+        assert_eq!(telem.recent_samples, 2);
+    }
+
+    #[test]
+    fn percentiles_u64_computes_nearest_rank() {
+        assert_eq!(percentiles_u64(&VecDeque::new()), (0, 0, 0));
+        assert_eq!(percentiles_u64(&VecDeque::from([42])), (42, 42, 42));
+        let samples: VecDeque<u64> = (1..=100).rev().collect();
+        assert_eq!(percentiles_u64(&samples), (50, 95, 100));
     }
 
     fn pixels(renderer: &mut VelloRenderer, texture: &VelloTexture) -> Vec<[u8; 4]> {

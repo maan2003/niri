@@ -539,19 +539,21 @@ impl Server {
                 self.reply_fds = fds;
                 Event::Dmabuf(desc)
             }
+            Request::GetTelemetry => Event::Telemetry(drm.telemetry(exec)),
             Request::Present {
                 output,
                 frame,
                 flags,
             } => {
-                let (submitted, states) = drm.present(exec, output, frame, flags)?;
+                let (submitted, states, release_fence) = drm.present(exec, output, frame, flags)?;
                 let event = Event::Notify(GpuEvent::Presented {
                     output,
                     frame,
                     submitted,
                     states,
                 });
-                if let Err(err) = self.chan.send(&event, &[]) {
+                let fds: Vec<BorrowedFd<'_>> = release_fence.iter().map(|fd| fd.as_fd()).collect();
+                if let Err(err) = self.chan.send(&event, &fds) {
                     warn!("error sending event to core: {err}");
                 }
                 Event::Ack

@@ -25,9 +25,9 @@ use smithay::wayland::presentation::Refresh;
 
 use super::{IpcOutputMap, OutputId, RenderResult};
 use crate::gpu::client::{GpuClient, Mode as GpuMode};
-use crate::gpu::protocol::GpuEvent;
+use crate::gpu::protocol::{GpuEvent, GpuTelemetry};
 use crate::gpu::remote::RemoteRenderer;
-use crate::niri::{client_allows, Niri, RedrawState, State};
+use crate::niri::{client_allows, Niri, OutputCoreTelemetry, RedrawState, State};
 use crate::utils::{get_monotonic_time, logical_output};
 
 pub struct Headless {
@@ -194,6 +194,49 @@ impl Headless {
 
     pub fn gpu_handle(&self) -> Option<crate::gpu::remote::GpuHandle> {
         self.renderer.as_ref().map(|r| r.gpu_handle())
+    }
+
+    pub fn gpu_telemetry(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<Result<GpuTelemetry, String>> {
+        self.renderer.as_ref().map(|r| {
+            r.gpu_telemetry(timeout)
+                .map_err(|err| format!("{err:#}"))
+        })
+    }
+
+    pub fn core_telemetry(&self, niri: &Niri) -> Vec<OutputCoreTelemetry> {
+        let mut out: Vec<OutputCoreTelemetry> = niri
+            .output_state
+            .iter()
+            .map(|(output, state)| {
+                let mode = output.current_mode();
+                let t = &state.telemetry;
+                OutputCoreTelemetry {
+                    output_ref: None,
+                    name: output.name(),
+                    width: mode.map(|m| m.size.w.max(0) as u32).unwrap_or(0),
+                    height: mode.map(|m| m.size.h.max(0) as u32).unwrap_or(0),
+                    refresh_mhz: mode.map(|m| m.refresh.max(0) as u32).unwrap_or(0),
+                    scale: output.current_scale().fractional_scale(),
+                    vrr_enabled: false,
+                    vrr_supported: false,
+                    blend: "sdr".to_owned(),
+                    frames_submitted: t.frames_submitted,
+                    frames_skipped: t.frames_skipped,
+                    vblanks_total: t.vblanks_total,
+                    vblanks_throttled: t.vblanks_throttled,
+                    estimated_vblanks: t.estimated_vblanks,
+                    missed_vblanks: t.missed_vblanks,
+                    max_vblank_overshoot_us: t.max_vblank_overshoot_us,
+                    drm_seq_gaps: t.drm_seq_gaps,
+                    present_to_vblank_us: t.present_to_vblank_stats(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {

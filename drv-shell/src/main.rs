@@ -930,6 +930,15 @@ fn one_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")
 }
 
+fn secret_prompt_is_error(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    lower.contains("wrong")
+        || lower.contains("blocked")
+        || lower.contains("didn't respond")
+        || lower.contains("tries left")
+        || lower.contains("last try")
+}
+
 fn paint_dialog(p: &Painter, d: &Dialog) {
     p.fill(0.08, 0.09, 0.12);
     p.text(PAD, PAD, 20., &format!("{} wants to {}", d.req.app, d.req.what), Align::Left, FG);
@@ -940,7 +949,8 @@ fn paint_dialog(p: &Painter, d: &Dialog) {
             hint("Enter allow   Esc refuse");
         }
         What::Secret { prompt } => {
-            p.text(PAD, PAD + 30., 14., prompt, Align::Left, DIM);
+            let prompt_color = if secret_prompt_is_error(prompt) { RED } else { DIM };
+            p.text(PAD, PAD + 30., 14., prompt, Align::Left, prompt_color);
             let line = format!("PIN: {}_", "\u{25cf}".repeat(d.typed.chars().count()));
             p.text(PAD, PAD + 54., 18., &line, Align::Left, BLUE);
             hint("Enter send   Esc refuse");
@@ -1375,7 +1385,7 @@ fn serve_ctl(
     let mut peers: HashMap<(String, String), OwnedFd> = HashMap::new();
     loop {
         match cap::recv_control(ctl_fd.as_raw_fd()) {
-            Ok(Some((ControlMsg::ReloadConfig, _))) => {}
+            Ok(Some((ControlMsg::ReloadConfig | ControlMsg::DiagMetrics, _))) => {}
             Ok(Some((ControlMsg::Attach { peer, app, role, caps }, mut fds))) => {
                 if peer.is_empty() || app.is_empty() {
                     drv_os::say!("drv-shell: ignoring attach with empty peer or app");
@@ -1912,5 +1922,16 @@ mod tests {
         drop(f_cli_cap);
         drop(drv_ctl);
         ctl_thread.join().unwrap();
+    }
+
+    #[test]
+    fn secret_prompt_highlights_errors_and_warnings() {
+        assert!(!secret_prompt_is_error("Enter its PIN to load its ssh keys"));
+        assert!(secret_prompt_is_error("Wrong PIN — try again (2 of 3)"));
+        assert!(secret_prompt_is_error("wrong pin"));
+        assert!(secret_prompt_is_error("Wrong PIN — last try before key pause (3 of 3)"));
+        assert!(secret_prompt_is_error("Security key didn't respond — try PIN again"));
+        assert!(secret_prompt_is_error("PIN is blocked"));
+        assert!(secret_prompt_is_error("2 tries left"));
     }
 }

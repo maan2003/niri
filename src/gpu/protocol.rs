@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use smithay::reexports::drm::control::Mode as DrmMode;
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// A cached compositor UI surface. Text is shaped in the core; only paint and positioned
 /// glyphs cross the wire. Colors are straight sRGB RGBA; the result is premultiplied RGBA8.
@@ -291,7 +291,7 @@ pub struct DmabufDesc {
 }
 
 /// A scanout target: one CRTC of one DRM device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OutputRef {
     pub dev: DevId,
     pub crtc: u32,
@@ -792,6 +792,8 @@ pub enum Request {
         format: u32,
         modifiers: Vec<u64>,
     },
+    /// Snapshot cumulative GPU/Vello and DRM frame-timing telemetry. Reply: `Telemetry`.
+    GetTelemetry,
     Shutdown,
 }
 
@@ -887,6 +889,49 @@ pub enum CastEvent {
     PipeWireFatal,
 }
 
+/// Cumulative + recent-window Vello renderer submission telemetry (strictly numeric).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VelloTelemetry {
+    pub submissions_total: u64,
+    pub submission_errors: u64,
+    pub submission_wall_us_total: u64,
+    pub submission_wall_us_avg: u64,
+    pub submission_wall_us_p50: u64,
+    pub submission_wall_us_p95: u64,
+    pub submission_wall_us_recent_max: u64,
+    pub submission_wall_us_max: u64,
+    pub recent_samples: u32,
+    pub acquire_us_total: u64,
+    pub acquire_us_max: u64,
+    pub encode_us_total: u64,
+    pub encode_us_max: u64,
+    pub fence_us_total: u64,
+    pub fence_us_max: u64,
+    pub ext_sem_fd_enabled: bool,
+    pub pending_semaphores: u32,
+    pub rasterizers: u32,
+}
+
+/// Per-output DRM scanout and frame-queue telemetry tracked in the GPU process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputGpuTelemetry {
+    pub output: OutputRef,
+    pub direct_scanout_frames: u64,
+    pub composited_frames: u64,
+    pub empty_frames: u64,
+    pub cpu_sync_waits: u64,
+    pub cpu_sync_wait_ns: u64,
+    pub queue_busy_errors: u64,
+    pub queue_other_errors: u64,
+}
+
+/// Combined telemetry snapshot returned by `Request::GetTelemetry`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuTelemetry {
+    pub vello: Option<VelloTelemetry>,
+    pub outputs: Vec<OutputGpuTelemetry>,
+}
+
 /// Outcome of adding a device given at startup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceResult {
@@ -941,6 +986,7 @@ pub enum Event {
         /// The "max bpc" property as actually committed, for IPC.
         max_bpc: Option<u8>,
     },
+    Telemetry(GpuTelemetry),
     Notify(GpuEvent),
     Error {
         message: String,
@@ -1041,5 +1087,50 @@ mod tests {
         let bytes = postcard::to_stdvec(&options).unwrap();
         let decoded: TextureOptions = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, options);
+    }
+
+    #[test]
+    fn gpu_telemetry_round_trips_postcard_and_json() {
+        let telemetry = GpuTelemetry {
+            vello: Some(VelloTelemetry {
+                submissions_total: 42,
+                submission_errors: 1,
+                submission_wall_us_total: 84_000,
+                submission_wall_us_avg: 2_000,
+                submission_wall_us_p50: 1_800,
+                submission_wall_us_p95: 3_500,
+                submission_wall_us_recent_max: 4_100,
+                submission_wall_us_max: 5_000,
+                recent_samples: 42,
+                acquire_us_total: 10_000,
+                acquire_us_max: 500,
+                encode_us_total: 50_000,
+                encode_us_max: 2_500,
+                fence_us_total: 4_000,
+                fence_us_max: 200,
+                ext_sem_fd_enabled: true,
+                pending_semaphores: 2,
+                rasterizers: 4,
+            }),
+            outputs: vec![OutputGpuTelemetry {
+                output: OutputRef { dev: 57856, crtc: 31 },
+                direct_scanout_frames: 100,
+                composited_frames: 200,
+                empty_frames: 15,
+                cpu_sync_waits: 0,
+                cpu_sync_wait_ns: 0,
+                queue_busy_errors: 1,
+                queue_other_errors: 0,
+            }],
+        };
+        let wire = postcard::to_stdvec(&Event::Telemetry(telemetry.clone())).unwrap();
+        let Event::Telemetry(decoded) = postcard::from_bytes(&wire).unwrap() else {
+            panic!("expected Event::Telemetry");
+        };
+        assert_eq!(decoded, telemetry);
+
+        let json = serde_json::to_string(&telemetry).unwrap();
+        let parsed: GpuTelemetry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, telemetry);
     }
 }

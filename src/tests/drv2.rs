@@ -610,3 +610,44 @@ fn spawn_routes_over_drv_cap_launcher_fd_when_set() {
     server.join().unwrap();
     assert_eq!(received, "{\"op\":\"spawn\",\"app\":\"browser\"}\n");
 }
+
+#[test]
+fn drv_ctl_diag_metrics_streams_numeric_json_and_closes() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use drv_policy::cap::{self, ControlMsg, SockKind};
+
+    let (drv_ctl, niri_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    let mut f = Fixture::without_policy(Config::default());
+    f.add_output(1, (1920, 1080));
+    f.niri().start_drv_ctl(niri_ctl).unwrap();
+
+    let (diag_cli, diag_srv) = cap::unix_pair(SockKind::Stream).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::DiagMetrics,
+        &[diag_srv.as_raw_fd()],
+    )
+    .unwrap();
+    drop(diag_srv);
+    f.dispatch();
+
+    let mut reader = UnixStream::from(diag_cli);
+    reader
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut raw = String::new();
+    reader.read_to_string(&mut raw).unwrap();
+    assert!(raw.ends_with('\n'), "expected newline-terminated JSON line");
+    assert_eq!(raw.lines().count(), 1, "expected single JSON line");
+
+    let snap: crate::drv2::DiagMetricsSnapshot = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(snap.schema_version, crate::drv2::DIAG_METRICS_SCHEMA_VERSION);
+    assert_eq!(snap.backend, "headless");
+    assert!(!snap.explicit_sync_enabled);
+    assert_eq!(snap.outputs.len(), 1);
+    assert_eq!(snap.outputs[0].core.name, "headless-1");
+    assert_eq!(snap.outputs[0].core.width, 1920);
+    assert_eq!(snap.outputs[0].core.height, 1080);
+    assert_eq!(snap.outputs[0].core.refresh_mhz, 60_000);
+}

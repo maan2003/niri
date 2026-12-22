@@ -53,6 +53,10 @@ pub enum ControlMsg {
     /// Sent to `compositor_ctl` on manifest reload so `niri` reloads its config file
     /// without dropping Wayland clients or restarting.
     ReloadConfig,
+    /// Sent to `compositor_ctl` with 1 `SCM_RIGHTS` connected stream FD so `niri` writes one
+    /// newline-terminated JSON object of strictly numeric frame-timing and GPU telemetry
+    /// (zero window titles, app IDs, screenshots, or input) and closes the stream.
+    DiagMetrics,
 }
 
 /// Fine-grained capability metadata attached to a peer FD by Ring 0 `drv`.
@@ -487,5 +491,34 @@ mod tests {
         let (got_msg, got_fds) = recv_control(srv_end.as_raw_fd()).unwrap().unwrap();
         assert_eq!(got_msg, ControlMsg::ReloadConfig);
         assert!(got_fds.is_empty());
+    }
+
+    #[test]
+    fn control_diag_metrics_serde_and_roundtrip() {
+        let json = serde_json::to_string(&ControlMsg::DiagMetrics).unwrap();
+        assert_eq!(json, r#"{"op":"diag_metrics"}"#);
+        let parsed: ControlMsg = serde_json::from_str(r#"{"op":"diag_metrics"}"#).unwrap();
+        assert_eq!(parsed, ControlMsg::DiagMetrics);
+
+        let (drv_end, srv_end) = unix_pair(SockKind::Seqpacket).unwrap();
+        let (diag_cli, diag_srv) = unix_pair(SockKind::Stream).unwrap();
+        send_control(
+            drv_end.as_raw_fd(),
+            &ControlMsg::DiagMetrics,
+            &[diag_srv.as_raw_fd()],
+        )
+        .unwrap();
+        drop(diag_srv);
+        let (got_msg, mut got_fds) = recv_control(srv_end.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(got_msg, ControlMsg::DiagMetrics);
+        assert_eq!(got_fds.len(), 1);
+        let mut srv_stream = UnixStream::from(got_fds.remove(0));
+        srv_stream.write_all(b"{\"ok\":true}\n").unwrap();
+        drop(srv_stream);
+
+        let mut cli_stream = UnixStream::from(diag_cli);
+        let mut out = String::new();
+        cli_stream.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "{\"ok\":true}\n");
     }
 }

@@ -30,9 +30,9 @@ use smithay::wayland::shm::{self, shm_format_to_fourcc};
 use super::client::GpuClient;
 use super::convert;
 use super::protocol::{
-    BlendParams, BlurParams, Caps, CastInfo, Command, CursorFrameDesc, Node, Op, OutputRef, Paint,
-    PostprocessParams, Rect, Request, SceneFrame, Target, TexId, TextureOptions, UiScene,
-    ANONYMOUS_NODE, MAX_CURSOR_FRAMES,
+    BlendParams, BlurParams, Caps, CastInfo, Command, CursorFrameDesc, GpuTelemetry, Node, Op,
+    OutputRef, Paint, PostprocessParams, Rect, Request, SceneFrame, Target, TexId, TextureOptions,
+    UiScene, ANONYMOUS_NODE, MAX_CURSOR_FRAMES,
 };
 
 const MAX_PENDING_FDS: usize = 32;
@@ -405,6 +405,10 @@ impl RemoteRenderer {
 
     pub fn caps(&self) -> Caps {
         self.shared.caps.read().unwrap().clone()
+    }
+
+    pub fn gpu_telemetry(&self, timeout: std::time::Duration) -> anyhow::Result<GpuTelemetry> {
+        self.shared.client.lock().unwrap().get_telemetry(timeout)
     }
 
     /// Formats the GPU process can render into, for allocating screencast / capture buffers.

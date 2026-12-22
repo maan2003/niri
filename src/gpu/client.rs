@@ -6,13 +6,14 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 
 use super::protocol::{
     self, Caps, CastCursorMode, CursorFrameDesc, DevId, DeviceResult, DmabufDesc, Event, GpuEvent,
-    Image, Rect, Request, TexId, PROTOCOL_VERSION,
+    GpuTelemetry, Image, Rect, Request, TexId, PROTOCOL_VERSION,
 };
 use super::transport::Channel;
 
@@ -46,8 +47,8 @@ pub struct GpuClient {
     child: Option<Child>,
     thread: Option<JoinHandle<anyhow::Result<()>>>,
     caps: Option<Caps>,
-    /// Unsolicited events that arrived while waiting for a reply.
-    events: VecDeque<GpuEvent>,
+    /// Unsolicited events (with any attached SCM_RIGHTS FDs) that arrived while waiting for a reply.
+    events: VecDeque<(GpuEvent, Vec<OwnedFd>)>,
     /// Called when an event is queued while a reply was awaited. The socket is no longer
     /// readable by then, so a level-triggered poll would not notice; this wakes the loop.
     waker: Option<Box<dyn Fn() + Send>>,
@@ -224,7 +225,7 @@ impl GpuClient {
             let (event, fds): (Event, Vec<OwnedFd>) = self.chan.recv()?;
             match event {
                 Event::Notify(ev) => {
-                    self.events.push_back(ev);
+                    self.events.push_back((ev, fds));
                     if let Some(waker) = &self.waker {
                         waker();
                     }
@@ -253,9 +254,9 @@ impl GpuClient {
 
     /// Reads one pending message without a request outstanding (the socket was readable).
     pub fn recv_event(&mut self) -> anyhow::Result<()> {
-        let (event, _): (Event, _) = self.chan.recv()?;
+        let (event, fds): (Event, Vec<OwnedFd>) = self.chan.recv()?;
         match event {
-            Event::Notify(ev) => self.events.push_back(ev),
+            Event::Notify(ev) => self.events.push_back((ev, fds)),
             other => bail!("unexpected unsolicited event from gpu process: {other:?}"),
         }
         Ok(())
@@ -266,6 +267,10 @@ impl GpuClient {
     }
 
     pub fn take_events(&mut self) -> Vec<GpuEvent> {
+        self.events.drain(..).map(|(ev, _fds)| ev).collect()
+    }
+
+    pub fn take_events_with_fds(&mut self) -> Vec<(GpuEvent, Vec<OwnedFd>)> {
         self.events.drain(..).collect()
     }
 
@@ -429,6 +434,18 @@ impl GpuClient {
         match self.request(&Request::ReadTexture { id, region, format }, &[])? {
             Event::Image(image) => Ok(image),
             other => Err(anyhow!("expected Image, got {other:?}")),
+        }
+    }
+
+    /// Queries the GPU process for cumulative Vello + DRM telemetry, bounding the round-trip
+    /// with `timeout` so diagnostics never stall the compositor if the GPU process is wedged.
+    pub fn get_telemetry(&mut self, timeout: Duration) -> anyhow::Result<GpuTelemetry> {
+        let _ = self.chan.set_timeout(Some(timeout));
+        let res = self.request(&Request::GetTelemetry, &[]);
+        let _ = self.chan.set_timeout(None);
+        match res? {
+            Event::Telemetry(telemetry) => Ok(telemetry),
+            other => Err(anyhow!("expected Telemetry, got {other:?}")),
         }
     }
 

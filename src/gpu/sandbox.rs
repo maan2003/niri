@@ -21,8 +21,15 @@ pub fn enabled() -> bool {
 pub fn lockdown() -> anyhow::Result<()> {
     let mut allow = Allowlist::base().context("seccomp baseline")?;
     // PipeWire pins the buffers it maps; Mesa stats its device's sysfs entry to learn the
-    // PCI ids (a stat by path, nothing it can open).
-    allow.allow(&[libc::SYS_mlock, libc::SYS_munlock, libc::SYS_newfstatat, libc::SYS_statx]);
+    // PCI ids (a stat by path, nothing it can open); fstatfs identifies immutable dma_buf
+    // SHM pools (DMA_BUF_MAGIC) on already-open fds.
+    allow.allow(&[
+        libc::SYS_mlock,
+        libc::SYS_munlock,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_fstatfs,
+    ]);
     // 'd' is DRM, 'b' dma-buf, '>' sync_file.
     for ty in *b"db>" {
         allow.ioctl_type(ty).context("seccomp ioctl rule")?;

@@ -11,7 +11,7 @@
 //! `--drv2-admin-sock` (`DRV2_NIRI_ADMIN_SOCK`) remains available as an optional flag for headless
 //! test harnesses (`--headless`, `list_windows`, `screenshot`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -32,7 +32,8 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::niri::State;
+use crate::gpu::protocol::{GpuTelemetry, OutputRef, VelloTelemetry};
+use crate::niri::{OutputCoreTelemetry, State};
 
 /// Environment variable naming `niri`'s `SOCK_SEQPACKET` control FD from Ring 0 `drv`.
 pub const ENV_CTL_FD: &str = "DRV_CTL_FD";
@@ -82,6 +83,17 @@ pub fn serve_drv_ctl(
                             "drv2 ctl: reload_config requested but config watcher is not running"
                         );
                     }
+                }
+                Ok(Some((ControlMsg::DiagMetrics, mut fds))) => {
+                    if fds.len() != 1 {
+                        warn!(
+                            "drv2 ctl: diag_metrics expected 1 SCM_RIGHTS stream fd, got {}",
+                            fds.len()
+                        );
+                        continue;
+                    }
+                    let stream_fd = fds.remove(0);
+                    handle_diag_metrics(state, stream_fd);
                 }
                 Ok(Some((
                     ControlMsg::Attach {
@@ -140,6 +152,134 @@ pub fn serve_drv_ctl(
         Ok(PostAction::Continue)
     })?;
     Ok(token)
+}
+
+/// Strictly numeric live frame-timing & GPU telemetry snapshot returned for
+/// `ControlMsg::DiagMetrics` (`drv-diag compositor`). Contains zero window titles,
+/// app IDs, VM names, screenshots, or input data.
+pub const DIAG_METRICS_SCHEMA_VERSION: u32 = 1;
+
+const DIAG_GPU_TIMEOUT: Duration = Duration::from_millis(250);
+const DIAG_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagMetricsSnapshot {
+    pub schema_version: u32,
+    pub backend: String,
+    pub uptime_ms: u64,
+    pub monitors_active: bool,
+    pub explicit_sync_enabled: bool,
+    pub gpu_telemetry_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_telemetry_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vello: Option<VelloTelemetry>,
+    pub outputs: Vec<DiagOutputMetrics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagOutputMetrics {
+    #[serde(flatten)]
+    pub core: OutputCoreTelemetry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<DiagOutputGpuMetrics>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagOutputGpuMetrics {
+    pub direct_scanout_frames: u64,
+    pub composited_frames: u64,
+    pub empty_frames: u64,
+    pub cpu_sync_waits: u64,
+    pub cpu_sync_wait_ns: u64,
+    pub queue_busy_errors: u64,
+    pub queue_other_errors: u64,
+}
+
+fn build_diag_metrics(
+    backend: &str,
+    uptime_ms: u64,
+    monitors_active: bool,
+    explicit_sync_enabled: bool,
+    core_outputs: Vec<OutputCoreTelemetry>,
+    gpu_result: Option<Result<GpuTelemetry, String>>,
+) -> DiagMetricsSnapshot {
+    let (gpu_telemetry_ok, gpu_telemetry_error, vello, gpu_by_output) = match gpu_result {
+        Some(Ok(gpu)) => {
+            let map: HashMap<OutputRef, DiagOutputGpuMetrics> = gpu
+                .outputs
+                .into_iter()
+                .map(|o| {
+                    (
+                        o.output,
+                        DiagOutputGpuMetrics {
+                            direct_scanout_frames: o.direct_scanout_frames,
+                            composited_frames: o.composited_frames,
+                            empty_frames: o.empty_frames,
+                            cpu_sync_waits: o.cpu_sync_waits,
+                            cpu_sync_wait_ns: o.cpu_sync_wait_ns,
+                            queue_busy_errors: o.queue_busy_errors,
+                            queue_other_errors: o.queue_other_errors,
+                        },
+                    )
+                })
+                .collect();
+            (true, None, gpu.vello, map)
+        }
+        Some(Err(err)) => (false, Some(err), None, HashMap::new()),
+        None => (false, None, None, HashMap::new()),
+    };
+
+    let outputs = core_outputs
+        .into_iter()
+        .map(|core| {
+            let gpu = core
+                .output_ref
+                .and_then(|oref| gpu_by_output.get(&oref).copied());
+            DiagOutputMetrics { core, gpu }
+        })
+        .collect();
+
+    DiagMetricsSnapshot {
+        schema_version: DIAG_METRICS_SCHEMA_VERSION,
+        backend: backend.to_owned(),
+        uptime_ms,
+        monitors_active,
+        explicit_sync_enabled,
+        gpu_telemetry_ok,
+        gpu_telemetry_error,
+        vello,
+        outputs,
+    }
+}
+
+fn handle_diag_metrics(state: &State, stream_fd: OwnedFd) {
+    let core_outputs = state.backend.core_telemetry(&state.niri);
+    let gpu_result = state.backend.gpu_telemetry(DIAG_GPU_TIMEOUT);
+    let snapshot = build_diag_metrics(
+        state.backend.backend_name(),
+        state.niri.start_time.elapsed().as_millis() as u64,
+        state.niri.monitors_active,
+        state.niri.drm_syncobj_state.is_some(),
+        core_outputs,
+        gpu_result,
+    );
+
+    let mut payload = match serde_json::to_vec(&snapshot) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!("drv2 ctl: failed to serialize diag_metrics snapshot: {err}");
+            return;
+        }
+    };
+    payload.push(b'\n');
+
+    let mut stream = UnixStream::from(stream_fd);
+    let _ = stream.set_write_timeout(Some(DIAG_WRITE_TIMEOUT));
+    if let Err(err) = stream.write_all(&payload) {
+        warn!("drv2 ctl: failed to write diag_metrics snapshot: {err}");
+    }
+    let _ = stream.flush();
 }
 
 /// Maximum length of a single newline-terminated admin request line.
@@ -892,5 +1032,89 @@ mod tests {
         server.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diag_metrics_merges_core_and_gpu_and_omits_output_ref() {
+        use crate::gpu::protocol::OutputGpuTelemetry;
+        use crate::niri::PresentToVblankStats;
+
+        let oref = OutputRef {
+            dev: 57856,
+            crtc: 31,
+        };
+        let core = vec![OutputCoreTelemetry {
+            output_ref: Some(oref),
+            name: "eDP-1".into(),
+            width: 2560,
+            height: 1600,
+            refresh_mhz: 60_000,
+            scale: 2.0,
+            vrr_enabled: false,
+            vrr_supported: true,
+            blend: "display_p3".into(),
+            frames_submitted: 100,
+            frames_skipped: 3,
+            vblanks_total: 100,
+            vblanks_throttled: 1,
+            estimated_vblanks: 3,
+            missed_vblanks: 0,
+            max_vblank_overshoot_us: 350,
+            drm_seq_gaps: 0,
+            present_to_vblank_us: PresentToVblankStats {
+                avg: 4100,
+                p95: 5900,
+                max: 7200,
+            },
+        }];
+        let gpu = GpuTelemetry {
+            vello: Some(VelloTelemetry {
+                submissions_total: 100,
+                ext_sem_fd_enabled: true,
+                rasterizers: 4,
+                ..Default::default()
+            }),
+            outputs: vec![OutputGpuTelemetry {
+                output: oref,
+                direct_scanout_frames: 20,
+                composited_frames: 80,
+                empty_frames: 3,
+                cpu_sync_waits: 0,
+                cpu_sync_wait_ns: 0,
+                queue_busy_errors: 0,
+                queue_other_errors: 0,
+            }],
+        };
+
+        let snap = build_diag_metrics("tty", 5000, true, true, core, Some(Ok(gpu)));
+        let json = serde_json::to_string(&snap).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(val["schema_version"], 1);
+        assert_eq!(val["backend"], "tty");
+        assert_eq!(val["explicit_sync_enabled"], true);
+        assert_eq!(val["gpu_telemetry_ok"], true);
+        assert!(val.get("gpu_telemetry_error").is_none());
+        assert_eq!(val["vello"]["ext_sem_fd_enabled"], true);
+        assert_eq!(val["outputs"][0]["name"], "eDP-1");
+        assert!(val["outputs"][0].get("output_ref").is_none());
+        assert_eq!(val["outputs"][0]["gpu"]["direct_scanout_frames"], 20);
+        assert_eq!(val["outputs"][0]["gpu"]["composited_frames"], 80);
+        assert_eq!(val["outputs"][0]["present_to_vblank_us"]["p95"], 5900);
+
+        // Fallback path when GPU telemetry times out/errors must still emit core outputs.
+        let fallback = build_diag_metrics(
+            "tty",
+            5000,
+            true,
+            false,
+            snap.outputs.into_iter().map(|o| o.core).collect(),
+            Some(Err("timeout".into())),
+        );
+        assert!(!fallback.gpu_telemetry_ok);
+        assert_eq!(fallback.gpu_telemetry_error.as_deref(), Some("timeout"));
+        assert!(fallback.vello.is_none());
+        assert_eq!(fallback.outputs.len(), 1);
+        assert!(fallback.outputs[0].gpu.is_none());
     }
 }

@@ -23,9 +23,11 @@ use niri_config::output::{HdrMode, Modeline};
 use niri_config::{Config, OutputName};
 use niri_ipc::{HSyncPolarity, VSyncPolarity};
 use smithay::backend::allocator::dmabuf::Dmabuf;
-use smithay::backend::drm::{DrmNode, NodeType};
+use smithay::backend::drm::{DrmDeviceFd, DrmNode, NodeType};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
-use smithay::backend::renderer::element::RenderElementStates;
+use smithay::backend::renderer::element::{
+    Element as _, Id, RenderElementPresentationState, RenderElementStates,
+};
 use smithay::backend::renderer::{ImportDma as _, Renderer as _};
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::desktop::utils::OutputPresentationFeedback;
@@ -39,11 +41,12 @@ use smithay::reexports::input::{Device as InputDevice, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::Scale;
+use smithay::utils::{DeviceFd, Scale};
 use smithay::wayland::color::management::{
     ImageDescription, Primaries as CmPrimaries, TransferFunction as CmTransferFunction,
 };
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal};
+use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
 use smithay::wayland::presentation::Refresh;
 use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 
@@ -55,11 +58,15 @@ use crate::gpu::client::GpuClient;
 use crate::gpu::convert;
 use crate::gpu::protocol::{
     Caps, CastEvent, ColorState, ConnectorInfo, DevId, DeviceResult, ElementState, Event, GpuEvent,
-    HdrCaps, HdrMetadataDesc, ModeDesc, OutputGeometry, OutputRef, PresentFlags, Request,
+    GpuTelemetry, HdrCaps, HdrMetadataDesc, ModeDesc, OutputGeometry, OutputRef, PresentFlags,
+    Request,
 };
 use crate::gpu::record::Recorder;
 use crate::gpu::remote::{DmabufAllocator, RemoteRenderer};
-use crate::niri::{client_allows, Niri, OutputRenderElements, RedrawState, State};
+use crate::niri::{
+    client_allows, ExplicitReleasePoint, Niri, OutputCoreTelemetry, OutputRenderElements,
+    RedrawState, State,
+};
 use crate::render_helpers::blend::{BlendSpace, DEFAULT_REFERENCE_LUMINANCE};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::{RenderCtx, RenderTarget};
@@ -143,9 +150,14 @@ struct Surface {
     recorder: Recorder,
     /// Geometry the GPU process currently has for this output.
     geometry: Option<OutputGeometry>,
+    /// Last active blend space for this output (reported in `drv-diag compositor`).
+    last_blend: Option<BlendSpace>,
     // The current scanout may still read client buffers after its first vblank.
     // Retire these only when a replacement frame reaches vblank or the output stops.
     current_elements: Vec<OutputRenderElements<RemoteRenderer>>,
+    /// Explicit-sync release points held for the currently scanning-out frame (ZeroCopy /
+    /// non-sync_file fallback; retired when a replacement frame reaches VBlank).
+    current_release_points: Vec<Arc<ExplicitReleasePoint>>,
     vblank_frame: Option<tracy_client::Frame>,
     vblank_frame_name: tracy_client::FrameName,
 }
@@ -159,8 +171,14 @@ struct PendingFrame {
     // Keep Wayland buffer release guards alive while the asynchronous GPU request runs.
     // A RemoteTexture or DMA-buf fd alone does not prevent client buffer reuse.
     elements: Vec<OutputRenderElements<RemoteRenderer>>,
+    /// Explicit-sync (`wp_linux_drm_syncobj_v1`) release points for surfaces in this frame.
+    release_points: Vec<(Id, Arc<ExplicitReleasePoint>)>,
     /// Filled in when the GPU reports the frame was submitted for scanout.
     feedback: Option<OutputPresentationFeedback>,
+    /// Target presentation time predicted by `FrameClock` when this frame was rendered.
+    target_presentation_time: Duration,
+    /// Monotonic timestamp when `Request::Present` was dispatched to the GPU process.
+    submitted_at: Duration,
 }
 
 fn output_ref_of(output: &Output) -> OutputRef {
@@ -326,9 +344,9 @@ impl Tty {
 
     /// Handles GPU events; returns the screencast events, which need the whole `State`.
     fn dispatch_gpu_events(&mut self, niri: &mut Niri) -> Vec<CastEvent> {
-        let events = self.renderer.client().take_events();
+        let events = self.renderer.client().take_events_with_fds();
         let mut cast_events = Vec::new();
-        for event in events {
+        for (event, mut fds) in events {
             match event {
                 GpuEvent::Cast(event) => cast_events.push(event),
                 GpuEvent::VBlank {
@@ -345,7 +363,10 @@ impl Tty {
                     frame,
                     submitted,
                     states,
-                } => self.on_presented(niri, output, frame, submitted, &states),
+                } => {
+                    let release_fence = fds.drain(..).next();
+                    self.on_presented(niri, output, frame, submitted, &states, release_fence);
+                }
                 GpuEvent::Error { message } => {
                     warn!("GPU process request failed: {message}");
                 }
@@ -725,6 +746,37 @@ impl Tty {
                     );
                 self.dmabuf_global = Some(dmabuf_global);
             }
+
+            // Expose `wp_linux_drm_syncobj_v1` (explicit sync) when the rendering DRM device
+            // supports kernel syncobj eventfds, gated by the same `PolicyGlobal::Dmabuf` filter.
+            match fd.try_clone() {
+                Ok(syncobj_fd) => {
+                    let import_fd = DrmDeviceFd::new(DeviceFd::from(syncobj_fd));
+                    if supports_syncobj_eventfd(&import_fd) {
+                        if let Some(existing) = niri.drm_syncobj_state.as_mut() {
+                            existing.update_device(import_fd);
+                        } else {
+                            niri.drm_syncobj_state = Some(DrmSyncobjState::new_with_filter::<
+                                State,
+                                _,
+                            >(
+                                &niri.display_handle,
+                                import_fd,
+                                client_allows(PolicyGlobal::Dmabuf),
+                            ));
+                            info!("enabled wp_linux_drm_syncobj_v1 explicit sync");
+                        }
+                    } else {
+                        debug!(
+                            "DRM device does not support syncobj_eventfd; \
+                             skipping wp_linux_drm_syncobj_v1"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!("error duplicating DRM fd for wp_linux_drm_syncobj_v1: {err:?}");
+                }
+            }
         }
 
         self.devices.insert(
@@ -973,6 +1025,22 @@ impl Tty {
                     )
                     .unwrap();
             }
+            if let Some(syncobj_state) = niri.drm_syncobj_state.take() {
+                let global = syncobj_state.into_global();
+                niri.display_handle.disable_global::<State>(global.clone());
+                niri.event_loop
+                    .insert_source(
+                        Timer::from_duration(Duration::from_secs(10)),
+                        move |_, _, state| {
+                            state
+                                .niri
+                                .display_handle
+                                .remove_global::<State>(global.clone());
+                            TimeoutAction::Drop
+                        },
+                    )
+                    .unwrap();
+            }
         }
 
         self.refresh_ipc_outputs(niri);
@@ -1143,7 +1211,9 @@ impl Tty {
             failed_color_state: None,
             recorder: Recorder::default(),
             geometry: None,
+            last_blend: None,
             current_elements: Vec::new(),
+            current_release_points: Vec::new(),
             vblank_frame: None,
             vblank_frame_name,
         });
@@ -1269,8 +1339,10 @@ impl Tty {
                 tty.on_vblank(&mut state.niri, output_ref, sequence, None, frame);
             })
         {
+            output_state.telemetry.vblanks_throttled += 1;
             return;
         }
+        output_state.telemetry.vblanks_total += 1;
 
         let redraw_needed = match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
             RedrawState::WaitingForVBlank { redraw_needed } => redraw_needed,
@@ -1287,6 +1359,48 @@ impl Tty {
         };
 
         if let Some(pending) = frame.and_then(|frame| self.pending_frames.remove(&frame)) {
+            // Frame-timing telemetry: present-to-vblank latency, missed vblanks & sequence gaps.
+            let vblank_ts = if !presentation_time.is_zero() && time >= pending.submitted_at {
+                time
+            } else {
+                now
+            };
+            output_state
+                .telemetry
+                .record_present_to_vblank(vblank_ts.saturating_sub(pending.submitted_at));
+
+            if !pending.target_presentation_time.is_zero() && time > pending.target_presentation_time
+            {
+                let overshoot = time - pending.target_presentation_time;
+                let overshoot_us = overshoot.as_micros() as u64;
+                output_state.telemetry.max_vblank_overshoot_us = output_state
+                    .telemetry
+                    .max_vblank_overshoot_us
+                    .max(overshoot_us);
+                let miss_threshold = refresh_interval
+                    .map(|r| r / 2)
+                    .unwrap_or(Duration::from_millis(8));
+                if !output_state.frame_clock.vrr() && overshoot > miss_threshold {
+                    output_state.telemetry.missed_vblanks += 1;
+                }
+            }
+
+            if let (Some(prev_seq), Some(refresh), Some(last_vb)) = (
+                output_state.last_drm_sequence,
+                refresh_interval,
+                output_state.telemetry.last_vblank_time,
+            ) {
+                let delta = (sequence as u32).wrapping_sub(prev_seq);
+                // Only treat a sequence jump as a gap when this frame was submitted for the
+                // immediately following vblank (active rendering, not idle/VT-switch).
+                if pending.submitted_at.saturating_sub(last_vb) <= refresh
+                    && delta > 1
+                    && delta < 1000
+                {
+                    output_state.telemetry.drm_seq_gaps += u64::from(delta - 1);
+                }
+            }
+
             // A later flip also retires frames whose vblank was lost during a mode change.
             let frame = frame.unwrap();
             self.pending_frames
@@ -1294,6 +1408,8 @@ impl Tty {
             // This flip retires the PREVIOUS frame, not the one just presented.
             if let Some(surface) = self.find_surface(output_ref) {
                 surface.current_elements = pending.elements;
+                surface.current_release_points =
+                    pending.release_points.into_iter().map(|(_, rp)| rp).collect();
             }
             if let Err(err) = self.renderer.cleanup_texture_cache() {
                 warn!("error cleaning up texture cache: {err}");
@@ -1317,6 +1433,7 @@ impl Tty {
                 feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, sequence, flags);
             }
         }
+        output_state.telemetry.last_vblank_time = Some(time);
         output_state.last_drm_sequence = Some(sequence as u32);
         output_state.frame_clock.presented(presentation_time);
 
@@ -1343,6 +1460,7 @@ impl Tty {
             return;
         };
 
+        output_state.telemetry.estimated_vblanks += 1;
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
 
         match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
@@ -1375,6 +1493,66 @@ impl Tty {
 
     pub fn gpu_handle(&self) -> crate::gpu::remote::GpuHandle {
         self.renderer.gpu_handle()
+    }
+
+    pub fn gpu_telemetry(&self, timeout: Duration) -> Option<Result<GpuTelemetry, String>> {
+        if !self.renderer_ready {
+            return None;
+        }
+        Some(
+            self.renderer
+                .gpu_telemetry(timeout)
+                .map_err(|err| format!("{err:#}")),
+        )
+    }
+
+    pub fn core_telemetry(&self, niri: &Niri) -> Vec<OutputCoreTelemetry> {
+        let mut out = Vec::new();
+        for (node, device) in &self.devices {
+            for (&crtc, connector) in &device.connectors {
+                let Some(surface) = connector.surface.as_ref() else {
+                    continue;
+                };
+                let Some(output_state) = niri.output_state.get(&surface.output) else {
+                    continue;
+                };
+                let mode = surface
+                    .output
+                    .current_mode()
+                    .unwrap_or_else(|| Mode::from(surface.mode));
+                let blend = match surface.last_blend {
+                    Some(BlendSpace::HdrPq { .. }) => "hdr_pq",
+                    Some(BlendSpace::DisplayP3) => "display_p3",
+                    None => "sdr",
+                };
+                let t = &output_state.telemetry;
+                out.push(OutputCoreTelemetry {
+                    output_ref: Some(OutputRef {
+                        dev: node.dev_id(),
+                        crtc,
+                    }),
+                    name: surface.output.name(),
+                    width: mode.size.w.max(0) as u32,
+                    height: mode.size.h.max(0) as u32,
+                    refresh_mhz: mode.refresh.max(0) as u32,
+                    scale: surface.output.current_scale().fractional_scale(),
+                    vrr_enabled: surface.vrr_enabled,
+                    vrr_supported: surface.vrr_supported,
+                    blend: blend.to_owned(),
+                    frames_submitted: t.frames_submitted,
+                    frames_skipped: t.frames_skipped,
+                    vblanks_total: t.vblanks_total,
+                    vblanks_throttled: t.vblanks_throttled,
+                    estimated_vblanks: t.estimated_vblanks,
+                    missed_vblanks: t.missed_vblanks,
+                    max_vblank_overshoot_us: t.max_vblank_overshoot_us,
+                    drm_seq_gaps: t.drm_seq_gaps,
+                    present_to_vblank_us: t.present_to_vblank_stats(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     pub fn with_primary_renderer<T>(
@@ -1440,6 +1618,9 @@ impl Tty {
         // (committing connector color properties standalone hangs some drivers, notably
         // nvidia).
         let (blend, content_in_blend_space) = self.reconcile_color_state(niri, output);
+        if let Some(surface) = self.find_surface(output_ref) {
+            surface.last_blend = blend;
+        }
 
         let ctx = RenderCtx {
             renderer: &mut self.renderer,
@@ -1447,6 +1628,15 @@ impl Tty {
             xray: None,
         };
         let mut elements = niri.render_to_vec(ctx, output, true);
+        let release_points: Vec<(Id, Arc<ExplicitReleasePoint>)> = elements
+            .iter()
+            .filter_map(|elem| {
+                let id = elem.id();
+                niri.surface_release_points
+                    .get(id)
+                    .map(|rp| (id.clone(), rp.clone()))
+            })
+            .collect();
 
         if niri.debug_draw_damage {
             let output_state = niri.output_state.get_mut(output).unwrap();
@@ -1481,6 +1671,9 @@ impl Tty {
             // The GPU never saw this frame; resend everything next time.
             surface.recorder.clear();
             drop(surface.vblank_frame.take());
+            if let Some(output_state) = niri.output_state.get_mut(output) {
+                output_state.telemetry.frames_skipped += 1;
+            }
             queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
             return rv;
         }
@@ -1528,6 +1721,7 @@ impl Tty {
         };
 
         // Both are one-way: the outcome arrives as GpuEvent::Presented, then VBlank.
+        let submitted_at = get_monotonic_time();
         let sent = self
             .renderer
             .flush()
@@ -1547,6 +1741,9 @@ impl Tty {
             let surface = self.find_surface(output_ref).unwrap();
             surface.recorder.clear();
             drop(surface.vblank_frame.take());
+            if let Some(output_state) = niri.output_state.get_mut(output) {
+                output_state.telemetry.frames_skipped += 1;
+            }
             queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
             return rv;
         }
@@ -1556,7 +1753,10 @@ impl Tty {
             PendingFrame {
                 output: output.clone(),
                 elements,
+                release_points,
                 feedback: None,
+                target_presentation_time,
+                submitted_at,
             },
         );
 
@@ -1585,6 +1785,7 @@ impl Tty {
         frame: u64,
         submitted: bool,
         states: &[ElementState],
+        release_fence: Option<OwnedFd>,
     ) {
         let _span = tracy_client::span!("Tty::on_presented");
         let Some(pending) = self.pending_frames.get(&frame) else {
@@ -1600,11 +1801,45 @@ impl Tty {
         niri.update_primary_scanout_output(&output, &states);
 
         if submitted {
+            if let Some(output_state) = niri.output_state.get_mut(&output) {
+                output_state.telemetry.frames_submitted += 1;
+            }
+            if let Some(pending) = self.pending_frames.get(&frame) {
+                for (id, rp) in &pending.release_points {
+                    let Some(elem_state) = states.states.get(id) else {
+                        continue;
+                    };
+                    match elem_state.presentation_state {
+                        RenderElementPresentationState::ZeroCopy => {
+                            // Direct scanout: KMS reads the buffer until the next VBlank flips
+                            // away from it, so rely on `current_release_points` Drop fallback.
+                            rp.mark_zero_copy();
+                        }
+                        RenderElementPresentationState::Rendering { .. } => {
+                            if let Some(sync_fd) = release_fence.as_ref() {
+                                if !rp.is_zero_copy() {
+                                    if let Err(err) = rp.import_sync_file(sync_fd.as_fd()) {
+                                        warn!(
+                                            "error importing sync_file into drm_syncobj \
+                                             release point: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        RenderElementPresentationState::Skipped => {}
+                    }
+                }
+            }
             let feedback = niri.take_presentation_feedbacks(&output, &states);
             if let Some(pending) = self.pending_frames.get_mut(&frame) {
                 pending.feedback = Some(feedback);
             }
             return;
+        }
+
+        if let Some(output_state) = niri.output_state.get_mut(&output) {
+            output_state.telemetry.frames_skipped += 1;
         }
 
         // Nothing changed on screen, so no vblank will come for this frame. Fall back to the

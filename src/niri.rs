@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -83,6 +83,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjState};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
@@ -372,6 +373,11 @@ pub struct Niri {
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub dmabuf_state: DmabufState,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
+    /// Active explicit-sync (`wp_linux_drm_syncobj_v1`) release points keyed by surface element
+    /// `Id`. Managed outside Smithay's private `Buffer` drop so composited frames can transfer
+    /// Vello's `sync_file` fence into the timeline point at `on_presented` without double-signaling.
+    pub surface_release_points: HashMap<Id, Arc<ExplicitReleasePoint>>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub seat_state: SeatState<State>,
     pub tablet_state: TabletManagerState,
@@ -574,6 +580,151 @@ pub struct DndIcon {
     pub offset: Point<i32, Logical>,
 }
 
+/// Explicit-sync (`wp_linux_drm_syncobj_v1`) release point guard.
+///
+/// Importing a GPU render `sync_file` fence hands signaling off to the kernel dma-fence timeline
+/// as soon as Vulkan compositing is submitted, avoiding stalls until VBlank. If no `sync_file`
+/// is imported before the last clone drops (direct scanout, skipped frame, unmap, or surface
+/// destruction), `Drop` signals the point synchronously as a safe fallback.
+#[derive(Debug)]
+pub struct ExplicitReleasePoint {
+    point: DrmSyncPoint,
+    completed: AtomicBool,
+    zero_copy: AtomicBool,
+}
+
+impl ExplicitReleasePoint {
+    pub fn new(point: DrmSyncPoint) -> Self {
+        Self {
+            point,
+            completed: AtomicBool::new(false),
+            zero_copy: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks that this buffer has been scanned out directly (ZeroCopy), so it must wait for
+    /// VBlank retirement rather than signaling on a subsequent composited render fence.
+    pub fn mark_zero_copy(&self) {
+        self.zero_copy.store(true, Ordering::Release);
+    }
+
+    pub fn is_zero_copy(&self) -> bool {
+        self.zero_copy.load(Ordering::Acquire)
+    }
+
+    /// Imports a Linux `sync_file` FD into this release point at most once.
+    pub fn import_sync_file(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        if self.completed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        match self.point.import_sync_file(fd) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Re-arm Drop fallback if the kernel rejected the import.
+                self.completed.store(false, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for ExplicitReleasePoint {
+    fn drop(&mut self) {
+        if !*self.completed.get_mut() {
+            if let Err(err) = self.point.signal() {
+                error!("Failed to signal syncobj release point: {err}");
+            }
+        }
+    }
+}
+
+/// Number of recent `present_to_vblank_us` samples retained per output for p95 latency.
+const RECENT_VBLANK_SAMPLES: usize = 120;
+
+/// Per-output core frame-timing telemetry accumulator kept on [`OutputState`].
+#[derive(Debug, Default)]
+pub struct OutputTelemetryTracker {
+    pub frames_submitted: u64,
+    pub frames_skipped: u64,
+    pub vblanks_total: u64,
+    pub vblanks_throttled: u64,
+    pub estimated_vblanks: u64,
+    pub missed_vblanks: u64,
+    pub max_vblank_overshoot_us: u64,
+    pub drm_seq_gaps: u64,
+    pub last_vblank_time: Option<Duration>,
+    present_to_vblank_samples: u64,
+    present_to_vblank_us_total: u64,
+    present_to_vblank_us_max: u64,
+    recent_present_to_vblank_us: VecDeque<u64>,
+}
+
+impl OutputTelemetryTracker {
+    pub fn record_present_to_vblank(&mut self, latency: Duration) {
+        let us = latency.as_micros() as u64;
+        self.present_to_vblank_samples += 1;
+        self.present_to_vblank_us_total = self.present_to_vblank_us_total.saturating_add(us);
+        self.present_to_vblank_us_max = self.present_to_vblank_us_max.max(us);
+        if self.recent_present_to_vblank_us.len() >= RECENT_VBLANK_SAMPLES {
+            self.recent_present_to_vblank_us.pop_front();
+        }
+        self.recent_present_to_vblank_us.push_back(us);
+    }
+
+    pub fn present_to_vblank_stats(&self) -> PresentToVblankStats {
+        let avg = if self.present_to_vblank_samples > 0 {
+            self.present_to_vblank_us_total / self.present_to_vblank_samples
+        } else {
+            0
+        };
+        let p95 = if self.recent_present_to_vblank_us.is_empty() {
+            0
+        } else {
+            let mut sorted: Vec<u64> = self.recent_present_to_vblank_us.iter().copied().collect();
+            sorted.sort_unstable();
+            let len = sorted.len();
+            let idx = (len * 95).div_ceil(100).saturating_sub(1).min(len - 1);
+            sorted[idx]
+        };
+        PresentToVblankStats {
+            avg,
+            p95,
+            max: self.present_to_vblank_us_max,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PresentToVblankStats {
+    pub avg: u64,
+    pub p95: u64,
+    pub max: u64,
+}
+
+/// Strictly numeric per-output core telemetry snapshot (merged with GPU telemetry in `drv2`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OutputCoreTelemetry {
+    #[serde(skip_serializing)]
+    pub output_ref: Option<crate::gpu::protocol::OutputRef>,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub scale: f64,
+    pub vrr_enabled: bool,
+    pub vrr_supported: bool,
+    pub blend: String,
+    pub frames_submitted: u64,
+    pub frames_skipped: u64,
+    pub vblanks_total: u64,
+    pub vblanks_throttled: u64,
+    pub estimated_vblanks: u64,
+    pub missed_vblanks: u64,
+    pub max_vblank_overshoot_us: u64,
+    pub drm_seq_gaps: u64,
+    pub present_to_vblank_us: PresentToVblankStats,
+}
+
 pub struct OutputState {
     pub global: GlobalId,
     pub frame_clock: FrameClock,
@@ -619,6 +770,8 @@ pub struct OutputState {
     pub blend_description: Option<ImageDescription>,
     /// Color transform matrix for the output.
     pub ctm: Option<niri_ipc::CtmMatrix>,
+    /// Live frame-timing telemetry for `drv-diag compositor`.
+    pub telemetry: OutputTelemetryTracker,
 }
 
 #[derive(Debug, Default)]
@@ -3091,6 +3244,8 @@ impl Niri {
             shm_state,
             output_manager_state,
             dmabuf_state,
+            drm_syncobj_state: None,
+            surface_release_points: HashMap::new(),
             fractional_scale_manager_state,
             seat_state,
             tablet_state,
@@ -3709,6 +3864,7 @@ impl Niri {
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
             blend_description: None,
             ctm: None,
+            telemetry: OutputTelemetryTracker::default(),
         };
         let rv = self.output_state.insert(output.clone(), state);
         assert!(rv.is_none(), "output was already tracked");

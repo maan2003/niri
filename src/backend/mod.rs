@@ -8,8 +8,9 @@ use smithay::backend::drm::DrmNode;
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
+use crate::gpu::protocol::GpuTelemetry;
 use crate::gpu::remote::RemoteRenderer;
-use crate::niri::Niri;
+use crate::niri::{Niri, OutputCoreTelemetry};
 use crate::utils::id::IdCounter;
 
 pub mod seat;
@@ -100,6 +101,27 @@ impl Backend {
         match self {
             Backend::Tty(tty) => Some(tty.gpu_handle()),
             Backend::Headless(headless) => headless.gpu_handle(),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Backend::Tty(_) => "tty",
+            Backend::Headless(_) => "headless",
+        }
+    }
+
+    pub fn gpu_telemetry(&self, timeout: Duration) -> Option<Result<GpuTelemetry, String>> {
+        match self {
+            Backend::Tty(tty) => tty.gpu_telemetry(timeout),
+            Backend::Headless(headless) => headless.gpu_telemetry(timeout),
+        }
+    }
+
+    pub fn core_telemetry(&self, niri: &Niri) -> Vec<OutputCoreTelemetry> {
+        match self {
+            Backend::Tty(tty) => tty.core_telemetry(niri),
+            Backend::Headless(headless) => headless.core_telemetry(niri),
         }
     }
 

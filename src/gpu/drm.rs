@@ -9,6 +9,7 @@ use std::iter::zip;
 use std::mem;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Context as _};
 use bytemuck::cast_slice_mut;
@@ -41,8 +42,8 @@ use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use super::convert;
 use super::exec::Executor;
 use super::protocol::{
-    BlendParams, ColorState, ConnectorInfo, DevId, ElementState, Event, HdrCaps, ModeDesc,
-    OutputGeometry, OutputRef, PresentFlags, Presentation,
+    BlendParams, ColorState, ConnectorInfo, DevId, ElementState, Event, GpuTelemetry, HdrCaps,
+    ModeDesc, OutputGeometry, OutputGpuTelemetry, OutputRef, PresentFlags, Presentation,
 };
 use super::scene::{self, NodeTracks};
 use super::vello::VelloRenderer;
@@ -133,6 +134,8 @@ struct Surface {
     geometry: OutputGeometry,
     /// Damage tracking state per core element id, so the DRM compositor sees real elements.
     elements: NodeTracks,
+    /// Cumulative DRM scanout and frame-queue telemetry for this output.
+    telemetry: OutputGpuTelemetry,
 }
 
 struct GammaProps {
@@ -639,6 +642,10 @@ impl DrmState {
                 last_blend: None,
                 geometry,
                 elements: NodeTracks::default(),
+                telemetry: OutputGpuTelemetry {
+                    output,
+                    ..Default::default()
+                },
             },
         );
 
@@ -819,13 +826,26 @@ impl DrmState {
         self.renderer_node
     }
 
+    pub fn telemetry(&self, exec: &Executor) -> GpuTelemetry {
+        let mut outputs: Vec<OutputGpuTelemetry> = self
+            .devices
+            .values()
+            .flat_map(|dev| dev.surfaces.values().map(|s| s.telemetry.clone()))
+            .collect();
+        outputs.sort_by_key(|o| o.output);
+        GpuTelemetry {
+            vello: exec.renderer.as_ref().map(|r| r.telemetry()),
+            outputs,
+        }
+    }
+
     pub fn present(
         &mut self,
         exec: &mut Executor,
         output: OutputRef,
         frame: u64,
         flags: PresentFlags,
-    ) -> anyhow::Result<(bool, Vec<ElementState>)> {
+    ) -> anyhow::Result<(bool, Vec<ElementState>, Option<OwnedFd>)> {
         let _span = tracy_client::span!("DrmState::present");
         let (device, crtc) = self.surface(output)?;
         let surface = device.surfaces.get_mut(&crtc).unwrap();
@@ -895,16 +915,28 @@ impl DrmState {
             })
             .collect();
 
-        if res.needs_sync() {
-            if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
+        let mut release_fence: Option<OwnedFd> = None;
+        let is_direct_scanout = matches!(res.primary_element, PrimaryPlaneElement::Element(_));
+        if let PrimaryPlaneElement::Swapchain(element) = &res.primary_element {
+            if res.needs_sync() {
                 let _span = tracy_client::span!("wait for completion");
+                let sync_start = Instant::now();
                 if let Err(err) = element.sync.wait() {
                     warn!("error waiting for frame completion: {err:?}");
                 }
+                surface.telemetry.cpu_sync_waits += 1;
+                surface.telemetry.cpu_sync_wait_ns = surface
+                    .telemetry
+                    .cpu_sync_wait_ns
+                    .saturating_add(sync_start.elapsed().as_nanos() as u64);
+            }
+            if !res.is_empty {
+                release_fence = element.sync.export();
             }
         }
         if res.is_empty {
-            return Ok((false, states));
+            surface.telemetry.empty_frames += 1;
+            return Ok((false, states, None));
         }
         drop(res);
         if let Err(err) = surface.compositor.queue_frame(frame) {
@@ -916,7 +948,10 @@ impl DrmState {
                 FrameError::DrmError(DrmError::Access(access))
                     if access.source.raw_os_error() == Some(libc::EBUSY)
             );
-            if !busy {
+            if busy {
+                surface.telemetry.queue_busy_errors += 1;
+            } else {
+                surface.telemetry.queue_other_errors += 1;
                 warn!("error queueing frame, resetting the DRM surface state: {err}");
                 if let Err(err) = surface.compositor.reset_state() {
                     warn!("error resetting DrmCompositor state: {err:?}");
@@ -924,7 +959,12 @@ impl DrmState {
             }
             bail!("error queueing frame: {err}");
         }
-        Ok((true, states))
+        if is_direct_scanout {
+            surface.telemetry.direct_scanout_frames += 1;
+        } else {
+            surface.telemetry.composited_frames += 1;
+        }
+        Ok((true, states, release_fence))
     }
 
     /// Returns the event to forward to the core.

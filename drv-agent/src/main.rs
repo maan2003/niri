@@ -60,19 +60,99 @@ enum Cmd {
     },
 }
 
-fn main() {
-    // ssh-add's askpass while loading: it runs us with the prompt as the one argument, and
-    // the PIN the door already has is in the environment.
-    if let Some(pin) = std::env::var_os("DRV_PIN") {
-        println!("{}", pin.to_string_lossy());
-        return;
+/// Maximum PIN prompts per `load_if_empty` call (keeps well below YubiKey's 8-try lockout).
+const MAX_PIN_ATTEMPTS: u32 = 3;
+/// Pause before retrying a transient USB/FIDO transport error with the same PIN.
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoadOutcome {
+    Loaded,
+    NoKeys,
+    WrongPin(String),
+    PinAuthBlocked,
+    PinBlocked,
+    TransientUsb(String),
+}
+
+fn classify_load_error(text: &str) -> LoadOutcome {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Check temporary PIN auth block (3 wrong tries -> reinsert required) before permanent block.
+    if lower.contains("pin_auth_blocked")
+        || lower.contains("pin auth blocked")
+        || lower.contains("temporarily blocked")
+        || lower.contains("reinsert")
+    {
+        return LoadOutcome::PinAuthBlocked;
     }
-    // ssh-agent's askpass while signing: the prompt as the one argument, the door's socket
-    // in the environment (ours to it).
+
+    if lower.contains("pin_blocked")
+        || lower.contains("pin blocked")
+        || lower.contains("locked")
+    {
+        return LoadOutcome::PinBlocked;
+    }
+
+    if lower.contains("no resident keys")
+        || lower.contains("no_credentials")
+        || lower.contains("no credentials")
+    {
+        return LoadOutcome::NoKeys;
+    }
+
+    // Explicit PIN rejection takes precedence over transport keywords (e.g. `sk-usbhid: FIDO_ERR_PIN_INVALID`).
+    if lower.contains("fido_err_pin_invalid")
+        || lower.contains("pin_invalid")
+        || lower.contains("pin_auth_invalid")
+        || lower.contains("invalid pin")
+        || lower.contains("incorrect pin")
+        || lower.contains("wrong pin")
+        || lower.contains("bad pin")
+        || lower.contains("pin invalid")
+    {
+        return LoadOutcome::WrongPin(trimmed.to_owned());
+    }
+
+    if lower.contains("fido_err_tx")
+        || lower.contains("fido_err_rx")
+        || lower.contains("fido_err_timeout")
+        || lower.contains("failed to open")
+        || lower.contains("no such device")
+        || lower.contains("device not found")
+        || lower.contains("communication")
+        || lower.contains("hid")
+        || lower.contains("busy")
+        || lower.contains("i/o error")
+        || lower.contains("io error")
+        || lower.contains("transport")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("libfido2")
+    {
+        return LoadOutcome::TransientUsb(trimmed.to_owned());
+    }
+
+    LoadOutcome::WrongPin(trimmed.to_owned())
+}
+
+fn main() {
+    let askpass_kind = std::env::var("SSH_ASKPASS_PROMPT").unwrap_or_default();
+    // ssh-add's askpass while loading: it runs us with the prompt as the one argument, and
+    // the PIN the door already has is in the environment. Touch prompts (`SSH_ASKPASS_PROMPT=none`)
+    // must route through `DRV_ASKPASS` instead so `drv-shell` shows the touch overlay.
+    if askpass_kind != "none" {
+        if let Some(pin) = std::env::var_os("DRV_PIN") {
+            println!("{}", pin.to_string_lossy());
+            return;
+        }
+    }
+    // ssh-agent's (and ssh-add's touch) askpass: the prompt as the one argument, the door's
+    // socket in the environment (ours to it).
     if let Some(sock) = std::env::var_os("DRV_ASKPASS") {
         let prompt = std::env::args().nth(1).unwrap_or_default();
-        let kind = std::env::var("SSH_ASKPASS_PROMPT").unwrap_or_default();
-        if let Err(err) = askpass(Path::new(&sock), &kind, &prompt) {
+        if let Err(err) = askpass(Path::new(&sock), &askpass_kind, &prompt) {
             drv_os::say!("drv-agent: askpass: {err}");
             process::exit(1);
         }
@@ -182,7 +262,7 @@ impl Door {
         let mut peers: HashMap<String, OwnedFd> = HashMap::new();
         loop {
             match cap::recv_control(ctl_fd.as_raw_fd()) {
-                Ok(Some((ControlMsg::ReloadConfig, _))) => {}
+                Ok(Some((ControlMsg::ReloadConfig | ControlMsg::DiagMetrics, _))) => {}
                 Ok(Some((
                     ControlMsg::Attach {
                         peer,
@@ -301,15 +381,73 @@ impl Door {
         if !authenticator_present() {
             return;
         }
-        let prompt = "Enter its PIN to load its ssh keys";
-        match self.shell.pin(app, uid, "use your security key", prompt) {
-            Ok(Some(pin)) => {
-                if let Err(err) = self.load_resident(&pin) {
+        let mut prompt = "Enter its PIN to load its ssh keys".to_owned();
+        for attempt in 1..=MAX_PIN_ATTEMPTS {
+            if attempt > 1 && !authenticator_present() {
+                return;
+            }
+            let pin = match self.shell.pin(app, uid, "use your security key", &prompt) {
+                Ok(Some(pin)) => pin,
+                Ok(None) => {
+                    drv_os::say!("drv-agent: {app} (uid {uid}): the PIN was refused");
+                    return;
+                }
+                Err(err) => {
+                    drv_os::say!("drv-agent: {err}");
+                    return;
+                }
+            };
+
+            let _active = Signing::start(self, app, uid);
+            let mut outcome = self.load_resident(&pin);
+            if let LoadOutcome::TransientUsb(err) = outcome {
+                drv_os::say!(
+                    "drv-agent: {app} (uid {uid}): transient USB error ({err}); retrying once"
+                );
+                std::thread::sleep(TRANSIENT_RETRY_DELAY);
+                outcome = self.load_resident(&pin);
+            }
+            drop(_active);
+
+            match outcome {
+                LoadOutcome::Loaded | LoadOutcome::NoKeys => return,
+                LoadOutcome::PinAuthBlocked => {
+                    drv_os::say!(
+                        "drv-agent: {app} (uid {uid}): security key PIN temporarily blocked — reinsert your security key to unblock"
+                    );
+                    return;
+                }
+                LoadOutcome::PinBlocked => {
+                    drv_os::say!(
+                        "drv-agent: {app} (uid {uid}): security key PIN is blocked/locked"
+                    );
+                    return;
+                }
+                LoadOutcome::TransientUsb(err) => {
                     drv_os::say!("drv-agent: {app} (uid {uid}): {err}");
+                    if attempt >= MAX_PIN_ATTEMPTS {
+                        return;
+                    }
+                    prompt = "Security key didn't respond — try PIN again".to_owned();
+                }
+                LoadOutcome::WrongPin(err) => {
+                    drv_os::say!("drv-agent: {app} (uid {uid}): {err}");
+                    let next = attempt + 1;
+                    if next > MAX_PIN_ATTEMPTS {
+                        drv_os::say!(
+                            "drv-agent: {app} (uid {uid}): stopping after {MAX_PIN_ATTEMPTS} PIN attempts"
+                        );
+                        return;
+                    }
+                    prompt = if next == MAX_PIN_ATTEMPTS {
+                        format!(
+                            "Wrong PIN — last try before key pause ({next} of {MAX_PIN_ATTEMPTS})"
+                        )
+                    } else {
+                        format!("Wrong PIN — try again ({next} of {MAX_PIN_ATTEMPTS})")
+                    };
                 }
             }
-            Ok(None) => drv_os::say!("drv-agent: {app} (uid {uid}): the PIN was refused"),
-            Err(err) => drv_os::say!("drv-agent: {err}"),
         }
     }
 
@@ -327,18 +465,36 @@ impl Door {
         }
     }
 
-    /// `ssh-add -K` against ssh-agent, the PIN through our own askpass.
-    fn load_resident(&self, pin: &str) -> Result<(), String> {
-        let me = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let out = Command::new(&self.ssh_add)
-            .arg("-K")
+    /// `ssh-add -K` against ssh-agent, with the PIN via `DRV_PIN` and touch prompts routed
+    /// through `DRV_ASKPASS` (detached from any TTY via `setsid()`).
+    fn load_resident(&self, pin: &str) -> LoadOutcome {
+        let me = match std::env::current_exe() {
+            Ok(me) => me,
+            Err(e) => return LoadOutcome::TransientUsb(format!("current_exe: {e}")),
+        };
+        let mut cmd = Command::new(&self.ssh_add);
+        cmd.arg("-K")
             .env("SSH_AUTH_SOCK", &self.private)
             .env("SSH_ASKPASS", me)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("DRV_PIN", pin)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("{}: {e}", self.ssh_add.display()))?;
+            .env("DRV_ASKPASS", ASKPASS)
+            .stdin(Stdio::null());
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = rustix::process::setsid();
+                    Ok(())
+                });
+            }
+        }
+        let out = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                return LoadOutcome::TransientUsb(format!("{}: {e}", self.ssh_add.display()));
+            }
+        };
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -346,14 +502,27 @@ impl Door {
         );
         let text = text.trim();
         if out.status.success() {
-            drv_os::say!("drv-agent: loaded resident keys: {text}");
-            Ok(())
+            match self.count_keys() {
+                Ok(n) if n > 0 => {
+                    drv_os::say!("drv-agent: loaded {n} resident key(s): {text}");
+                    LoadOutcome::Loaded
+                }
+                Ok(_) => {
+                    drv_os::say!("drv-agent: no resident keys loaded: {text}");
+                    LoadOutcome::NoKeys
+                }
+                Err(err) => {
+                    drv_os::say!("drv-agent: loaded resident keys (count failed: {err}): {text}");
+                    LoadOutcome::Loaded
+                }
+            }
         } else {
-            Err(if text.is_empty() {
+            let msg = if text.is_empty() {
                 format!("ssh-add -K: {}", out.status)
             } else {
                 text.to_owned()
-            })
+            };
+            classify_load_error(&msg)
         }
     }
 
@@ -656,5 +825,77 @@ mod tests {
         agent_thread.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_load_error_covers_pin_block_usb_and_nokeys() {
+        assert!(matches!(
+            classify_load_error("Unable to load resident keys: FIDO_ERR_PIN_INVALID"),
+            LoadOutcome::WrongPin(_)
+        ));
+        assert!(matches!(
+            classify_load_error("sk-usbhid: FIDO_ERR_PIN_INVALID"),
+            LoadOutcome::WrongPin(_)
+        ));
+        assert!(matches!(
+            classify_load_error("Couldn't load resident keys: incorrect PIN"),
+            LoadOutcome::WrongPin(_)
+        ));
+        assert!(matches!(
+            classify_load_error("ssh-add -K: exit status: 1"),
+            LoadOutcome::WrongPin(_)
+        ));
+
+        assert_eq!(
+            classify_load_error("fido_dev_get_assert failed: FIDO_ERR_PIN_AUTH_BLOCKED"),
+            LoadOutcome::PinAuthBlocked
+        );
+        assert_eq!(
+            classify_load_error("PIN temporarily blocked; please reinsert security key"),
+            LoadOutcome::PinAuthBlocked
+        );
+
+        assert_eq!(
+            classify_load_error("Unable to load resident keys: FIDO_ERR_PIN_BLOCKED"),
+            LoadOutcome::PinBlocked
+        );
+        assert_eq!(
+            classify_load_error("Authenticator PIN is locked"),
+            LoadOutcome::PinBlocked
+        );
+
+        assert!(matches!(
+            classify_load_error("fido_dev_info_manifest: FIDO_ERR_TX"),
+            LoadOutcome::TransientUsb(_)
+        ));
+        assert!(matches!(
+            classify_load_error("FIDO_ERR_RX while reading reply"),
+            LoadOutcome::TransientUsb(_)
+        ));
+        assert!(matches!(
+            classify_load_error("FIDO_ERR_TIMEOUT"),
+            LoadOutcome::TransientUsb(_)
+        ));
+        assert!(matches!(
+            classify_load_error("failed to open /dev/hidraw0: No such device"),
+            LoadOutcome::TransientUsb(_)
+        ));
+        assert!(matches!(
+            classify_load_error("hidraw communication I/O error"),
+            LoadOutcome::TransientUsb(_)
+        ));
+        assert!(matches!(
+            classify_load_error("libfido2 transport error: device busy"),
+            LoadOutcome::TransientUsb(_)
+        ));
+
+        assert_eq!(
+            classify_load_error("No resident keys found"),
+            LoadOutcome::NoKeys
+        );
+        assert_eq!(
+            classify_load_error("FIDO_ERR_NO_CREDENTIALS"),
+            LoadOutcome::NoKeys
+        );
     }
 }
