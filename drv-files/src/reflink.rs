@@ -229,18 +229,31 @@ impl ReflinkGrants {
         }
     }
 
-    /// Revokes all staged document grants for `app` by removing `<files>/.docs/<app>`.
+    /// Revokes all staged document grants for `app` by removing all entries inside
+    /// `<files>/.docs/<app>` while preserving the `<files>/.docs/<app>` directory itself (so
+    /// `virtiofsd` mounts and per-app `files_doc_<app>_t` SELinux labels survive app restarts).
     ///
     /// For `Open` grants this deletes the isolated CoW copies; for `Edit`/`Save` grants this
     /// unlinks the staged hardlinks while preserving the original files under `<files>`.
     pub fn revoke_app(&self, app: &str) -> io::Result<()> {
         validate_app(app)?;
         let app_dir = self.docs_root().join(app);
-        match fs::remove_dir_all(&app_dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
+        let entries = match fs::read_dir(&app_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -449,7 +462,8 @@ mod tests {
         assert!(root.join(".docs/browser").exists());
 
         grants.revoke_app("browser").unwrap();
-        assert!(!root.join(".docs/browser").exists());
+        assert!(root.join(".docs/browser").is_dir());
+        assert!(fs::read_dir(root.join(".docs/browser")).unwrap().next().is_none());
         // Revoking again when already clean is a no-op.
         grants.revoke_app("browser").unwrap();
         // Original files remain untouched.
