@@ -6303,7 +6303,7 @@ impl Niri {
         self.frame_callback_fallback_timer = Some(token);
     }
 
-    fn surface_tree_has_pending_frame_callbacks(surface: &WlSurface) -> bool {
+    pub fn surface_tree_has_pending_frame_callbacks(surface: &WlSurface) -> bool {
         let has = Cell::new(false);
         with_surface_tree_downward(
             surface,
