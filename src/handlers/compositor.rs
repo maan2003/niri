@@ -111,7 +111,9 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
 
-        if !is_sync_subsurface(surface) && Niri::surface_tree_has_pending_frame_callbacks(surface) {
+        if !is_sync_subsurface(surface)
+            && crate::niri::Niri::surface_tree_has_pending_frame_callbacks(surface)
+        {
             self.niri.arm_frame_callback_fallback_timer();
         }
 
