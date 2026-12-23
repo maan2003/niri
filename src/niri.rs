@@ -6338,8 +6338,16 @@ impl Niri {
         self.layout.with_windows(|mapped, _, _, _| {
             if !any {
                 if let Some(toplevel) = mapped.window.toplevel() {
-                    if Self::surface_tree_has_pending_frame_callbacks(toplevel.wl_surface()) {
+                    let surface = toplevel.wl_surface();
+                    if Self::surface_tree_has_pending_frame_callbacks(surface) {
                         any = true;
+                    } else {
+                        for (popup, _) in PopupManager::popups_for_surface(surface) {
+                            if Self::surface_tree_has_pending_frame_callbacks(popup.wl_surface()) {
+                                any = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -6349,8 +6357,14 @@ impl Niri {
         }
         for (output, state) in &self.output_state {
             for surface in layer_map_for_output(output).layers() {
-                if Self::surface_tree_has_pending_frame_callbacks(surface.wl_surface()) {
+                let wl_surface = surface.wl_surface();
+                if Self::surface_tree_has_pending_frame_callbacks(wl_surface) {
                     return true;
+                }
+                for (popup, _) in PopupManager::popups_for_surface(wl_surface) {
+                    if Self::surface_tree_has_pending_frame_callbacks(popup.wl_surface()) {
+                        return true;
+                    }
                 }
             }
             if let Some(surface) = &state.lock_surface {
