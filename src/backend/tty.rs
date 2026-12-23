@@ -642,6 +642,10 @@ impl Tty {
                 niri.notify_activity();
                 niri.monitors_active = true;
                 self.set_monitors_active(true);
+                niri.restore_backlight();
+                if niri.is_locked() {
+                    niri.arm_lock_dpms_timer();
+                }
                 if niri.has_pending_frame_callbacks() {
                     niri.arm_frame_callback_fallback_timer();
                 }
@@ -1324,6 +1328,12 @@ impl Tty {
             error!("missing output state for {name}");
             return;
         };
+
+        // Ignore stale VBlank events from flips cancelled by DPMS off (`ClearOutputs`).
+        if !niri.monitors_active && frame.is_none() {
+            trace!("ignoring stale vblank on {name} while monitors are inactive");
+            return;
+        }
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
         let time = if presentation_time.is_zero() {
@@ -2150,7 +2160,8 @@ impl Tty {
     }
 
     pub fn set_monitors_active(&mut self, active: bool) {
-        // Turning monitors on happens by rendering; off means showing black.
+        // Turning monitors on happens via the next full atomic modeset commit in `present()`;
+        // turning them off commits DPMS off (CRTC ACTIVE=0, planes and connectors disabled).
         if active {
             return;
         }
@@ -2158,13 +2169,14 @@ impl Tty {
             warn!("error clearing outputs: {err:?}");
             return;
         }
-        // The blocking KMS clear retired every plane and cancelled pending flips.
+        // The blocking KMS DPMS-off commit retired every plane and cancelled pending flips.
         // No VBlank will arrive for those frames while the monitors are off.
         self.pending_frames.clear();
         for device in self.devices.values_mut() {
             for connector in device.connectors.values_mut() {
                 if let Some(surface) = &mut connector.surface {
                     surface.current_elements.clear();
+                    surface.current_release_points.clear();
                 }
             }
         }

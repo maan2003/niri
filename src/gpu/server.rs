@@ -545,7 +545,24 @@ impl Server {
                 frame,
                 flags,
             } => {
-                let (submitted, states, release_fence) = drm.present(exec, output, frame, flags)?;
+                let (submitted, states, release_fence) =
+                    match drm.present(exec, output, frame, flags) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            // Core is waiting on `Presented` / `VBlank` for this frame; report
+                            // `submitted: false` so the output never wedges in `WaitingForVBlank`.
+                            let event = Event::Notify(GpuEvent::Presented {
+                                output,
+                                frame,
+                                submitted: false,
+                                states: Vec::new(),
+                            });
+                            if let Err(send_err) = self.chan.send(&event, &[]) {
+                                warn!("error sending failed present event to core: {send_err}");
+                            }
+                            return Err(err);
+                        }
+                    };
                 let event = Event::Notify(GpuEvent::Presented {
                     output,
                     frame,

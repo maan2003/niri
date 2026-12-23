@@ -152,6 +152,10 @@ impl State {
             if should_notify_activity(&event) {
                 self.niri.notify_activity();
             }
+            // Restart the 15 s lock screen-off grace timer on active input while locked.
+            if self.niri.is_locked() && should_activate_monitors(&event) {
+                self.niri.reset_lock_dpms_timer();
+            }
         } else {
             // Power on monitors if they were off.
             if should_activate_monitors(&event) {

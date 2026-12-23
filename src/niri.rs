@@ -503,6 +503,12 @@ pub struct Niri {
     pub idle_inhibited: bool,
     /// On-demand timer firing at the current `lease_until` deadline (disarmed while locked).
     lease_timer: Option<RegistrationToken>,
+    /// One-shot 15 s timer that powers off monitors after locking if no input arrives.
+    lock_dpms_timer: Option<RegistrationToken>,
+    /// Whether `lock_dpms_timer` was already reset during this event loop iteration.
+    lock_dpms_timer_got_reset: bool,
+    /// On-demand timer sweeping expired `xdg_activation_v1` tokens (armed only while tokens exist).
+    activation_token_cleanup_timer: Option<RegistrationToken>,
     /// On-demand 1 s fallback frame-callback timer (only armed while at least one surface has
     /// pending `wl_surface::frame` callbacks).
     frame_callback_fallback_timer: Option<RegistrationToken>,
@@ -1084,6 +1090,7 @@ impl State {
         self.niri.clock.clear();
         self.niri.pointer_inactivity_timer_got_reset = false;
         self.niri.notified_activity_this_iteration = false;
+        self.niri.lock_dpms_timer_got_reset = false;
     }
 
     // We monitor both libinput and logind: libinput is always there (including without DBus), but
@@ -3059,17 +3066,6 @@ impl Niri {
             move |_client| advertise_color_management,
         );
         let activation_state = XdgActivationState::new::<State>(&display_handle);
-        event_loop
-            .insert_source(
-                Timer::from_duration(XDG_ACTIVATION_TOKEN_TIMEOUT),
-                |_, _, state| {
-                    state.niri.activation_state.retain_tokens(|_, token_data| {
-                        token_data.timestamp.elapsed() < XDG_ACTIVATION_TOKEN_TIMEOUT
-                    });
-                    TimeoutAction::ToDuration(XDG_ACTIVATION_TOKEN_TIMEOUT)
-                },
-            )
-            .unwrap();
 
         let mutter_x11_interop_state =
             MutterX11InteropManagerState::new::<State, _>(&display_handle, move |_| true);
@@ -3314,6 +3310,9 @@ impl Niri {
             sleep_skew: get_boot_time().saturating_sub(get_monotonic_time()),
             idle_inhibited: false,
             lease_timer: None,
+            lock_dpms_timer: None,
+            lock_dpms_timer_got_reset: false,
+            activation_token_cleanup_timer: None,
             frame_callback_fallback_timer: None,
             auth_link: None,
             pending_attachments,
@@ -3607,6 +3606,65 @@ impl Niri {
             // A backlog means drv-keys is behind; one more press would not help.
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => (),
             Err(err) => warn!("the line to drv-keys: {err}"),
+        }
+    }
+
+    /// Sends a command to `drv-keys` if connected (silent no-op in headless/test runs).
+    fn send_keys_best_effort(&mut self, cmd: &str) {
+        let Some(keys) = self.keys.as_mut() else {
+            return;
+        };
+        match std::io::Write::write_all(keys, format!("{cmd}\n").as_bytes()) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(err) => warn!("the line to drv-keys: {err}"),
+        }
+    }
+
+    pub fn restore_backlight(&mut self) {
+        self.send_keys_best_effort("backlight restore");
+    }
+
+    /// Arms the on-demand cleanup timer for `xdg_activation_v1` tokens if not already armed.
+    /// When it fires, expired tokens are pruned and the timer drops itself once no tokens remain.
+    pub fn arm_activation_token_cleanup_timer(&mut self) {
+        if self.activation_token_cleanup_timer.is_some() {
+            return;
+        }
+        let token = self
+            .event_loop
+            .insert_source(
+                Timer::from_duration(XDG_ACTIVATION_TOKEN_TIMEOUT),
+                |_, _, state| {
+                    let mut next_delay: Option<Duration> = None;
+                    state.niri.activation_state.retain_tokens(|_, token_data| {
+                        let elapsed = token_data.timestamp.elapsed();
+                        if elapsed < XDG_ACTIVATION_TOKEN_TIMEOUT {
+                            let remaining = XDG_ACTIVATION_TOKEN_TIMEOUT.saturating_sub(elapsed);
+                            next_delay = Some(match next_delay {
+                                Some(cur) => cur.min(remaining),
+                                None => remaining,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if let Some(delay) = next_delay {
+                        TimeoutAction::ToDuration(delay.max(Duration::from_millis(1)))
+                    } else {
+                        state.niri.activation_token_cleanup_timer = None;
+                        TimeoutAction::Drop
+                    }
+                },
+            )
+            .unwrap();
+        self.activation_token_cleanup_timer = Some(token);
+    }
+
+    pub fn disarm_activation_token_cleanup_timer(&mut self) {
+        if let Some(token) = self.activation_token_cleanup_timer.take() {
+            self.event_loop.remove(token);
         }
     }
 
@@ -4012,12 +4070,25 @@ impl Niri {
     }
 
     pub fn deactivate_monitors(&mut self, backend: &mut Backend) {
+        self.disarm_lock_dpms_timer();
         if !self.monitors_active {
             return;
         }
 
         self.monitors_active = false;
+        self.send_keys_best_effort("backlight off");
         backend.set_monitors_active(false);
+        // ClearOutputs cancels any in-flight page flips; reset outputs to Idle so
+        // `activate_monitors()` -> `queue_redraw_all()` never wedges in `WaitingForVBlank`.
+        for state in self.output_state.values_mut() {
+            match mem::replace(&mut state.redraw_state, RedrawState::Idle) {
+                RedrawState::WaitingForEstimatedVBlank(token)
+                | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
+                    self.event_loop.remove(token);
+                }
+                RedrawState::Idle | RedrawState::Queued | RedrawState::WaitingForVBlank { .. } => (),
+            }
+        }
     }
 
     pub fn activate_monitors(&mut self, backend: &mut Backend) {
@@ -4027,11 +4098,15 @@ impl Niri {
 
         self.monitors_active = true;
         backend.set_monitors_active(true);
+        self.send_keys_best_effort("backlight restore");
 
         if self.has_pending_frame_callbacks() {
             self.arm_frame_callback_fallback_timer();
         }
         self.queue_redraw_all();
+        if self.is_locked() {
+            self.arm_lock_dpms_timer();
+        }
     }
 
     pub fn output_under(&self, pos: Point<f64, Logical>) -> Option<(&Output, Point<f64, Logical>)> {
@@ -7444,6 +7519,46 @@ impl Niri {
             };
             self.accept_lock(confirmation);
         }
+        self.arm_lock_dpms_timer();
+    }
+
+    /// Arms a one-shot 15 s timer to power off monitors while locked. Disarmed if monitors
+    /// are already inactive or the session is unlocked.
+    pub fn arm_lock_dpms_timer(&mut self) {
+        const LOCK_DPMS_TIMEOUT: Duration = Duration::from_secs(15);
+
+        self.disarm_lock_dpms_timer();
+        if !self.monitors_active || !self.is_locked() {
+            return;
+        }
+        let token = self
+            .event_loop
+            .insert_source(Timer::from_duration(LOCK_DPMS_TIMEOUT), |_, _, state| {
+                state.niri.lock_dpms_timer = None;
+                if state.niri.is_locked() && state.niri.monitors_active {
+                    debug!("lock DPMS timeout elapsed; powering off monitors");
+                    state.niri.deactivate_monitors(&mut state.backend);
+                }
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        self.lock_dpms_timer = Some(token);
+    }
+
+    /// Restarts the 15 s lock DPMS grace period on user input (rate-limited to once per
+    /// event loop iteration).
+    pub fn reset_lock_dpms_timer(&mut self) {
+        if self.lock_dpms_timer_got_reset {
+            return;
+        }
+        self.arm_lock_dpms_timer();
+        self.lock_dpms_timer_got_reset = true;
+    }
+
+    pub fn disarm_lock_dpms_timer(&mut self) {
+        if let Some(token) = self.lock_dpms_timer.take() {
+            self.event_loop.remove(token);
+        }
     }
 
     /// drv-authd verified the PIN: unlock and send the lock client away.
@@ -7451,6 +7566,7 @@ impl Niri {
         info!("unlocked by drv-authd; locking again after {idle_timeout:?} of inactivity");
         self.lease_idle_timeout = idle_timeout;
         self.lease_until = Some(get_boot_time() + idle_timeout);
+        self.disarm_lock_dpms_timer();
         self.arm_lease_timer();
         if let LockState::Locked(lock) = &self.lock_state {
             if lock.is_alive() {
@@ -7694,6 +7810,9 @@ impl Niri {
     /// The lock client released its lock. Without a lease from drv-authd we stay locked.
     pub fn unlock(&mut self) {
         info!("lock client released its lock");
+        if !self.is_locked() {
+            self.disarm_lock_dpms_timer();
+        }
         self.drop_lock_client();
     }
 

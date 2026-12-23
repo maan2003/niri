@@ -136,6 +136,9 @@ struct Surface {
     elements: NodeTracks,
     /// Cumulative DRM scanout and frame-queue telemetry for this output.
     telemetry: OutputGpuTelemetry,
+    /// Set while the CRTC is powered down via DPMS off (`clear_outputs`), cleared once the
+    /// wake-up modeset commit succeeds in `present`.
+    dpms_off: bool,
 }
 
 struct GammaProps {
@@ -438,6 +441,7 @@ impl DrmState {
                 warn!("error resetting DrmCompositor state: {err:?}");
             }
             surface.compositor.reset_buffers();
+            surface.dpms_off = false;
         }
         Ok(())
     }
@@ -624,9 +628,14 @@ impl DrmState {
         if debug_tint {
             compositor.set_debug_flags(DebugFlags::TINT);
         }
+        let mut dpms_off = false;
         if clear {
-            if let Err(err) = compositor.clear() {
-                warn!("error clearing drm surface: {err:?}");
+            match compositor.clear() {
+                Ok(()) => {
+                    compositor.reset_buffers();
+                    dpms_off = true;
+                }
+                Err(err) => warn!("error clearing drm surface: {err:?}"),
             }
         }
 
@@ -646,6 +655,7 @@ impl DrmState {
                     output,
                     ..Default::default()
                 },
+                dpms_off,
             },
         );
 
@@ -778,9 +788,30 @@ impl DrmState {
     pub fn clear_outputs(&mut self) -> anyhow::Result<()> {
         let mut failure = None;
         for device in self.devices.values_mut() {
+            if !device.drm.is_active() {
+                continue;
+            }
             for surface in device.surfaces.values_mut() {
-                if let Err(err) = surface.compositor.clear().context("clearing DRM surface") {
-                    failure.get_or_insert(err);
+                if surface.dpms_off {
+                    continue;
+                }
+                // On atomic KMS, `DrmCompositor::clear()` invokes `AtomicDrmSurface::disable()`,
+                // committing CRTC ACTIVE=0, MODE_ID=0, connector CRTC_ID=0, and disabling all
+                // planes with ALLOW_MODESET while keeping `pending` intact for re-enable.
+                match surface
+                    .compositor
+                    .clear()
+                    .context("disabling DRM surface (DPMS off)")
+                {
+                    Ok(()) => {
+                        // Force age 0 on the wake-up frame so the primary plane always renders a
+                        // fresh framebuffer with a valid sync fence.
+                        surface.compositor.reset_buffers();
+                        surface.dpms_off = true;
+                    }
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                    }
                 }
             }
         }
@@ -850,6 +881,33 @@ impl DrmState {
         let (device, crtc) = self.surface(output)?;
         let surface = device.surfaces.get_mut(&crtc).unwrap();
         ensure!(device.drm.is_active(), "device is inactive");
+
+        if surface.dpms_off {
+            // Re-sync kernel CRTC state and recreate mode/HDR property blobs before re-enabling
+            // the display pipe (ACTIVE 0 -> 1), so waking up after DPMS off (or suspend while off)
+            // always performs a clean full atomic modeset commit.
+            if let Err(err) = surface.compositor.reset_state() {
+                warn!("error resetting DrmCompositor state on DPMS wake: {err:?}");
+            }
+            if let Some(gamma_props) = &surface.gamma_props {
+                if gamma_props.previous_blob.is_some() {
+                    if let Err(err) = gamma_props.restore_gamma(&device.drm) {
+                        warn!("error restoring gamma on DPMS wake: {err:?}");
+                    }
+                }
+            }
+            if let Some(ctm_props) = &mut surface.ctm_props {
+                if let Some(ctm) = surface.pending_ctm.take() {
+                    if let Err(err) = ctm_props.set_ctm(&device.drm, ctm.as_ref()) {
+                        warn!("error applying pending CTM on DPMS wake: {err:?}");
+                    }
+                } else if ctm_props.previous_blob.is_some() {
+                    if let Err(err) = ctm_props.restore_ctm(&device.drm) {
+                        warn!("error restoring CTM on DPMS wake: {err:?}");
+                    }
+                }
+            }
+        }
 
         let frame_rec = exec
             .output_frames
@@ -959,6 +1017,7 @@ impl DrmState {
             }
             bail!("error queueing frame: {err}");
         }
+        surface.dpms_off = false;
         if is_direct_scanout {
             surface.telemetry.direct_scanout_frames += 1;
         } else {
