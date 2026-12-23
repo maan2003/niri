@@ -248,6 +248,10 @@ pub struct Niri {
     pub config: Rc<RefCell<Config>>,
     /// Calloop token for Ring 0 `drv`'s `DRV_CTL_FD` (`SOCK_SEQPACKET`).
     pub drv_ctl_token: Option<RegistrationToken>,
+    /// Duped handle to `DRV_CTL_FD` for emitting `CompositorEvent`s back to Ring 0 `drv`.
+    pub drv_ctl_tx: Option<OwnedFd>,
+    /// Last `VisiblePeers` list emitted over `DRV_CTL_FD` (for deduplication).
+    pub last_visible_peers: Option<Vec<String>>,
     /// Capability FD (`DRV_CAP_LAUNCHER_FD`) for `spawn "<app>"` requests.
     pub drv_launcher_cap: Option<Arc<OwnedFd>>,
     /// `drv 2.0` admin socket guard (unlinks socket on drop; optional for headless tests).
@@ -1082,6 +1086,8 @@ impl State {
             let _span = tracy_client::span!("flush_clients");
             self.niri.display_handle.flush_clients().unwrap();
         }
+
+        self.niri.sync_visible_peers();
 
         #[cfg(feature = "dbus")]
         self.niri.update_locked_hint();
@@ -3350,6 +3356,8 @@ impl Niri {
             casting: screencasting,
 
             drv_ctl_token: None,
+            drv_ctl_tx: None,
+            last_visible_peers: None,
             drv_launcher_cap: None,
             drv2_admin_socket: None,
             drv2_admin_token: None,
@@ -3392,11 +3400,91 @@ impl Niri {
         if let Some(old_token) = self.drv_ctl_token.take() {
             self.event_loop.remove(old_token);
         }
+        self.drv_ctl_tx = None;
+        self.last_visible_peers = None;
+
+        let tx_fd = ctl_fd
+            .try_clone()
+            .context("error duplicating DRV_CTL_FD for compositor events")?;
         let token = crate::drv2::serve_drv_ctl(&self.event_loop, ctl_fd)
             .context("error registering DRV_CTL_FD on event loop")?;
         info!("polling Ring 0 drv control channel (DRV_CTL_FD)");
         self.drv_ctl_token = Some(token);
+        self.drv_ctl_tx = Some(tx_fd);
         Ok(())
+    }
+
+    /// Compute the sorted, deduplicated list of `vm_id`s for all mapped VM windows currently
+    /// visible on an active workspace of any monitor.
+    ///
+    /// Returns an empty list while the session is locked or monitors are powered off (DPMS).
+    pub fn visible_vm_peers(&self) -> Vec<String> {
+        use smithay::reexports::wayland_server::Resource as _;
+
+        if self.is_locked() || !self.monitors_active {
+            return Vec::new();
+        }
+
+        let mut peers = Vec::new();
+        for monitor in self.layout.monitors() {
+            for mapped in monitor.active_workspace_ref().windows() {
+                let Some(toplevel) = mapped.window.toplevel() else {
+                    continue;
+                };
+                let surface = toplevel.wl_surface();
+                if let Some(vm_id) = surface.client().and_then(|c| {
+                    c.get_data::<ClientState>()
+                        .and_then(|d| d.vm.as_ref().map(|v| v.vm_id.clone()))
+                }) {
+                    peers.push(vm_id);
+                }
+            }
+        }
+        peers.sort_unstable();
+        peers.dedup();
+        peers
+    }
+
+    /// Emit `CompositorEvent::VisiblePeers` over `DRV_CTL_FD` whenever the set of visible VM
+    /// peers changes. Sends nothing when unchanged.
+    pub fn sync_visible_peers(&mut self) {
+        use std::os::fd::AsRawFd as _;
+
+        let Some(tx_fd) = self.drv_ctl_tx.as_ref() else {
+            return;
+        };
+
+        let peers = self.visible_vm_peers();
+        if self.last_visible_peers.as_ref() == Some(&peers) {
+            return;
+        }
+
+        let ev = drv_policy::cap::CompositorEvent::VisiblePeers {
+            peers: peers.clone(),
+        };
+        match drv_policy::cap::send_compositor_event(tx_fd.as_raw_fd(), &ev) {
+            Ok(()) => {
+                debug!("drv2 ctl: sent visible_peers={peers:?}");
+                self.last_visible_peers = Some(peers);
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                debug!("drv2 ctl: visible_peers send would block; will retry");
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                warn!("drv2 ctl: failed to send visible_peers ({err}); closing tx handle");
+                self.drv_ctl_tx = None;
+            }
+            Err(err) => {
+                warn!("drv2 ctl: failed to send visible_peers: {err}");
+            }
+        }
     }
 
     /// Register a per-VM Wayland capability FD (`server_cap_fd`) received via `DRV_CTL_FD`

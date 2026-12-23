@@ -59,6 +59,18 @@ pub enum ControlMsg {
     DiagMetrics,
 }
 
+/// Event sent asynchronously by the compositor (`niri`) back to Ring 0 `drv` over `DRV_CTL_FD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CompositorEvent {
+    /// Sorted, deduplicated list of VM peer IDs currently visible on an active workspace
+    /// (empty while the session is locked or monitors are powered off).
+    VisiblePeers {
+        #[serde(default)]
+        peers: Vec<String>,
+    },
+}
+
 /// Fine-grained capability metadata attached to a peer FD by Ring 0 `drv`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerCaps {
@@ -351,6 +363,56 @@ pub fn recv_control(ctl_fd: RawFd) -> io::Result<Option<(ControlMsg, Vec<OwnedFd
     Ok(Some((msg, fds)))
 }
 
+/// Sends a JSON [`CompositorEvent`] non-blockingly (`MSG_NOSIGNAL | MSG_DONTWAIT`) over a
+/// `SOCK_SEQPACKET` control FD from the compositor to Ring 0 `drv`.
+pub fn send_compositor_event(fd: RawFd, ev: &CompositorEvent) -> io::Result<()> {
+    let bytes = serde_json::to_vec(ev)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    if bytes.len() > MAX_MSG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "compositor event exceeds MAX_MSG_BYTES",
+        ));
+    }
+    loop {
+        let n = unsafe {
+            libc::send(
+                fd,
+                bytes.as_ptr() as *const libc::c_void,
+                bytes.len(),
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+        if n >= 0 {
+            if (n as usize) != bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short send on compositor event",
+                ));
+            }
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Receives a JSON [`CompositorEvent`] from a `SOCK_SEQPACKET` control FD.
+/// Returns `Ok(None)` on clean EOF.
+pub fn recv_compositor_event(fd: RawFd) -> io::Result<Option<CompositorEvent>> {
+    let mut buf = vec![0u8; MAX_MSG_BYTES];
+    let (n, _fds) = recv_msg_fds(fd, &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let ev: CompositorEvent = serde_json::from_slice(&buf[..n])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Some(ev))
+}
+
 /// Reads an inherited capability FD number from an environment variable (e.g. `DRV_CTL_FD`).
 pub fn inherited_fd(env_var: &str) -> io::Result<Option<OwnedFd>> {
     let Some(val) = std::env::var_os(env_var) else {
@@ -520,5 +582,35 @@ mod tests {
         let mut out = String::new();
         cli_stream.read_to_string(&mut out).unwrap();
         assert_eq!(out, "{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn compositor_event_visible_peers_serde_and_roundtrip() {
+        let ev = CompositorEvent::VisiblePeers {
+            peers: vec!["browser".into(), "work".into()],
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"event":"visible_peers","peers":["browser","work"]}"#);
+        let parsed: CompositorEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ev);
+
+        // Missing `peers` field defaults to empty Vec.
+        let defaulted: CompositorEvent =
+            serde_json::from_str(r#"{"event":"visible_peers"}"#).unwrap();
+        assert_eq!(defaulted, CompositorEvent::VisiblePeers { peers: vec![] });
+
+        let (drv_end, comp_end) = unix_pair(SockKind::Seqpacket).unwrap();
+        send_compositor_event(comp_end.as_raw_fd(), &ev).unwrap();
+        let got = recv_compositor_event(drv_end.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(got, ev);
+
+        let empty = CompositorEvent::VisiblePeers { peers: vec![] };
+        send_compositor_event(comp_end.as_raw_fd(), &empty).unwrap();
+        let got_empty = recv_compositor_event(drv_end.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(got_empty, empty);
+
+        // Clean EOF returns Ok(None).
+        drop(comp_end);
+        assert!(recv_compositor_event(drv_end.as_raw_fd()).unwrap().is_none());
     }
 }

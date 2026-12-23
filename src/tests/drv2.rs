@@ -516,6 +516,7 @@ fn drv_ctl_attach_connect_cap_and_detach_with_zero_sockets() {
     drop(drv_ctl);
     f.dispatch();
     assert!(f.niri().drv_ctl_token.is_none());
+    assert!(f.niri().drv_ctl_tx.is_none());
 }
 
 #[test]
@@ -650,4 +651,224 @@ fn drv_ctl_diag_metrics_streams_numeric_json_and_closes() {
     assert_eq!(snap.outputs[0].core.width, 1920);
     assert_eq!(snap.outputs[0].core.height, 1080);
     assert_eq!(snap.outputs[0].core.refresh_mhz, 60_000);
+}
+
+#[test]
+fn drv_ctl_emits_visible_peers_on_visibility_transitions_only() {
+    use std::io;
+    use std::os::fd::AsRawFd as _;
+    use drv_policy::cap::{self, CompositorEvent, ControlMsg, PeerCaps, SockKind};
+
+    fn drain_events(fd: std::os::fd::RawFd) -> Vec<CompositorEvent> {
+        let mut events = Vec::new();
+        loop {
+            match cap::recv_compositor_event(fd) {
+                Ok(Some(ev)) => events.push(ev),
+                Ok(None) => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected recv_compositor_event error: {err}"),
+            }
+        }
+        events
+    }
+
+    let (drv_ctl, niri_ctl) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    crate::drv2::set_nonblocking(drv_ctl.as_raw_fd()).unwrap();
+
+    let mut f = Fixture::without_policy(Config::default());
+    f.add_output(1, (1920, 1080));
+    f.niri().unlock_with_lease(Duration::from_secs(3600));
+    f.niri().start_drv_ctl(niri_ctl).unwrap();
+
+    // Attach two capability VM peers: "browser" and "editor".
+    let (browser_srv_cap, browser_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Attach {
+            peer: "browser".to_owned(),
+            app: "browser".to_owned(),
+            role: "wayland".to_owned(),
+            caps: PeerCaps::default(),
+        },
+        &[browser_srv_cap.as_raw_fd()],
+    )
+    .unwrap();
+    drop(browser_srv_cap);
+
+    let (editor_srv_cap, editor_cli_cap) = cap::unix_pair(SockKind::Seqpacket).unwrap();
+    cap::send_control(
+        drv_ctl.as_raw_fd(),
+        &ControlMsg::Attach {
+            peer: "editor".to_owned(),
+            app: "editor".to_owned(),
+            role: "wayland".to_owned(),
+            caps: PeerCaps::default(),
+        },
+        &[editor_srv_cap.as_raw_fd()],
+    )
+    .unwrap();
+    drop(editor_srv_cap);
+
+    f.dispatch();
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers { peers: vec![] }]
+    );
+
+    // Repeating refresh with no visibility change must NOT emit duplicate events.
+    f.niri_state().refresh_and_flush_clients();
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Connect Wayland clients via 0-RTT capability FDs.
+    let browser_stream = UnixStream::from(
+        cap::connect_cap(browser_cli_cap.as_raw_fd(), SockKind::Stream).unwrap(),
+    );
+    let browser_id = f.attach_client_stream(browser_stream);
+    let editor_stream = UnixStream::from(
+        cap::connect_cap(editor_cli_cap.as_raw_fd(), SockKind::Stream).unwrap(),
+    );
+    let editor_id = f.attach_client_stream(editor_stream);
+    // Connecting without mapping any windows still emits nothing new.
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Map a window from "browser" -> VisiblePeers(["browser"]).
+    let win = f.client(browser_id).create_window();
+    let browser_surface_1 = win.surface.clone();
+    win.commit();
+    f.roundtrip(browser_id);
+    // Unmapped window must not be reported yet.
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    let win = f.client(browser_id).window(&browser_surface_1);
+    win.attach_new_buffer();
+    win.ack_last_and_commit();
+    f.double_roundtrip(browser_id);
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers {
+            peers: vec!["browser".to_owned()],
+        }]
+    );
+
+    // No-op roundtrip/refresh does NOT resend VisiblePeers.
+    f.roundtrip(browser_id);
+    f.niri_state().refresh_and_flush_clients();
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Mapping a second window from the same VM ("browser") is deduplicated -> no event.
+    let win2 = f.client(browser_id).create_window();
+    let browser_surface_2 = win2.surface.clone();
+    win2.commit();
+    f.roundtrip(browser_id);
+    let win2 = f.client(browser_id).window(&browser_surface_2);
+    win2.attach_new_buffer();
+    win2.ack_last_and_commit();
+    f.double_roundtrip(browser_id);
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Map a window from "editor" and float it -> both tiled & floating windows are included,
+    // sorted alphabetically.
+    let ewin = f.client(editor_id).create_window();
+    let editor_surface = ewin.surface.clone();
+    ewin.commit();
+    f.roundtrip(editor_id);
+    let ewin = f.client(editor_id).window(&editor_surface);
+    ewin.attach_new_buffer();
+    ewin.ack_last_and_commit();
+    f.double_roundtrip(editor_id);
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers {
+            peers: vec!["browser".to_owned(), "editor".to_owned()],
+        }]
+    );
+
+    f.niri().layout.toggle_window_floating(None);
+    f.double_roundtrip(editor_id);
+    // Floating window stays visible on active workspace -> set unchanged, no event resent.
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Switch to the empty workspace below -> VisiblePeers([]).
+    f.niri().layout.switch_workspace_down();
+    f.niri_state().refresh_and_flush_clients();
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers { peers: vec![] }]
+    );
+    f.niri_state().refresh_and_flush_clients();
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Switch back up -> VisiblePeers(["browser", "editor"]).
+    f.niri().layout.switch_workspace_up();
+    f.niri_state().refresh_and_flush_clients();
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers {
+            peers: vec!["browser".to_owned(), "editor".to_owned()],
+        }]
+    );
+
+    // Lock session -> VisiblePeers([]).
+    f.niri().lock_now();
+    f.niri_state().refresh_and_flush_clients();
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers { peers: vec![] }]
+    );
+    f.niri_state().refresh_and_flush_clients();
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Unlock session -> VisiblePeers(["browser", "editor"]).
+    f.niri().unlock_with_lease(Duration::from_secs(3600));
+    f.niri_state().refresh_and_flush_clients();
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers {
+            peers: vec!["browser".to_owned(), "editor".to_owned()],
+        }]
+    );
+
+    // Deactivate monitors (DPMS off) -> VisiblePeers([]).
+    {
+        let state = f.niri_state();
+        state.niri.deactivate_monitors(&mut state.backend);
+        state.refresh_and_flush_clients();
+    }
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers { peers: vec![] }]
+    );
+    f.niri_state().refresh_and_flush_clients();
+    assert!(drain_events(drv_ctl.as_raw_fd()).is_empty());
+
+    // Reactivate monitors (DPMS on) -> VisiblePeers(["browser", "editor"]).
+    {
+        let state = f.niri_state();
+        state.niri.activate_monitors(&mut state.backend);
+        state.refresh_and_flush_clients();
+    }
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers {
+            peers: vec!["browser".to_owned(), "editor".to_owned()],
+        }]
+    );
+
+    // Unmap the floating "editor" window -> VisiblePeers(["browser"]).
+    let ewin = f.client(editor_id).window(&editor_surface);
+    ewin.attach_null();
+    ewin.commit();
+    f.double_roundtrip(editor_id);
+    assert_eq!(
+        drain_events(drv_ctl.as_raw_fd()),
+        vec![CompositorEvent::VisiblePeers {
+            peers: vec!["browser".to_owned()],
+        }]
+    );
+
+    // Dropping Ring 0's end causes EPIPE on the next send and clears drv_ctl_tx cleanly.
+    drop(drv_ctl);
+    f.niri().lock_now();
+    f.niri_state().refresh_and_flush_clients();
+    assert!(f.niri().drv_ctl_tx.is_none());
 }

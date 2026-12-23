@@ -135,6 +135,7 @@ pub fn serve_drv_ctl(
                 Ok(None) => {
                     info!("drv2 ctl: DRV_CTL_FD closed (EOF)");
                     state.niri.drv_ctl_token = None;
+                    state.niri.drv_ctl_tx = None;
                     return Ok(PostAction::Remove);
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -145,6 +146,7 @@ pub fn serve_drv_ctl(
                 Err(err) => {
                     warn!("drv2 ctl: recv_control error: {err}");
                     state.niri.drv_ctl_token = None;
+                    state.niri.drv_ctl_tx = None;
                     return Ok(PostAction::Remove);
                 }
             }
