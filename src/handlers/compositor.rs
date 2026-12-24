@@ -122,10 +122,19 @@ impl CompositorHandler for State {
             root_surface = parent;
         }
 
-        // Update the cached root surface.
-        self.niri
+        // Update the cached root surface. If `surface` was previously attached to a different
+        // root (e.g. Chromium hiding a WaylandBubble via `wl_subsurface::destroy` + `commit`),
+        // queue a redraw on the previous root's output so the detached subsurface does not stay
+        // painted on static/paused frames.
+        let prev_root = self
+            .niri
             .root_surface
             .insert(surface.clone(), root_surface.clone());
+        if let Some(prev) = prev_root {
+            if prev != root_surface {
+                queue_redraw_for_root(self, &prev);
+            }
+        }
 
         if is_sync_subsurface(surface) {
             return;
@@ -562,11 +571,14 @@ impl CompositorHandler for State {
         // This is still not perfect, as this function is called already after the (first)
         // subsurface is destroyed; in the case of alacritty, this is the top CSD shadow. But, it
         // gets most of the job done.
-        if let Some(root) = self.niri.root_surface.get(surface) {
-            if let Some((mapped, output)) = self.niri.layout.find_window_and_output(root) {
+        if let Some(root) = self.niri.root_surface.get(surface).cloned() {
+            if let Some((mapped, output)) = self.niri.layout.find_window_and_output(&root) {
                 let window = mapped.window.clone();
                 let output = output.cloned();
                 self.store_unmap_snapshot(&window, output.as_ref());
+            }
+            if root != *surface {
+                queue_redraw_for_root(self, &root);
             }
         }
 
@@ -592,6 +604,30 @@ impl CompositorHandler for State {
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+fn queue_redraw_for_root(state: &mut State, root: &WlSurface) {
+    if let Some(window) = state.niri.host.find(root) {
+        window.on_commit();
+        state.niri.queue_redraw_all();
+        return;
+    }
+    if let Some((mapped, output)) = state.niri.layout.find_window_and_output(root) {
+        let window = mapped.window.clone();
+        let output = output.cloned();
+        window.on_commit();
+        if let Some(output) = output {
+            state.niri.queue_redraw(&output);
+        }
+        return;
+    }
+    if let Some(popup) = state.niri.popups.find_popup(root) {
+        if let Some(output) = state.output_for_popup(&popup) {
+            state.niri.queue_redraw(&output.clone());
+        }
+        return;
+    }
+    state.layer_shell_handle_commit(root);
 }
 
 impl ShmHandler for State {

@@ -1852,6 +1852,10 @@ impl Tty {
             output_state.telemetry.frames_skipped += 1;
         }
 
+        // Empty-damage frame: discard any pending wp_presentation_feedbacks committed for this
+        // frame instead of leaving them hanging indefinitely (per wp_presentation protocol).
+        drop(niri.take_presentation_feedbacks(&output, &states));
+
         // Nothing changed on screen, so no vblank will come for this frame. Fall back to the
         // estimated vblank timer like an in-process no-damage render would.
         self.pending_frames.remove(&frame);

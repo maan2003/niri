@@ -6025,38 +6025,49 @@ impl Niri {
             let offscreen_data = mapped.offscreen_data();
             let offscreen_data = offscreen_data.as_ref();
 
-            win.with_surfaces(|surface, states| {
-                let primary_scanout_output = states
-                    .data_map
-                    .get_or_insert_threadsafe(Mutex::<PrimaryScanoutOutput>::default);
-                let mut primary_scanout_output = primary_scanout_output.lock().unwrap();
-
+            let resolve_id = |surface: &WlSurface| {
                 let mut id = Id::from_wayland_resource(surface);
-
                 if let Some(data) = offscreen_data {
                     // We have offscreen data; it's likely that all surfaces are on it.
                     if data.states.element_was_presented(id.clone()) {
                         // If the surface was presented to the offscreen, use the offscreen's id.
                         id = data.id.clone();
                     }
+                }
+                id
+            };
 
-                    // If we the surface wasn't presented to the offscreen it can mean:
-                    //
-                    // - The surface was invisible. For example, it's obscured by another surface on
-                    //   the offscreen, or simply isn't mapped.
-                    // - The surface is rendered separately from the offscreen, for example: popups
-                    //   during the window resize animation.
-                    //
-                    // In both of these cases, using the original surface element id and the
-                    // original states is the correct thing to do. We may find the surface in the
-                    // original states (in the second case). Either way, we definitely know it is
-                    // *not* in the offscreen, and we won't miss it.
-                    //
-                    // There's one edge case: if the surface is both in the offscreen and separate,
-                    // and the offscreen itself is invisible, while the separate surface is
-                    // visible. In this case we'll currently mark the surface as invisible. We
-                    // don't really use offscreens like that however, and if we start, it's easy
-                    // enough to fix (need an extra check).
+            // Pass 1: propagate presentation from visible child subsurfaces up to their
+            // occluded ancestor container surfaces (e.g. Chromium's 1x1 `root_surface` covered
+            // by an opaque `primary_subsurface`, which attaches `wl_surface::frame` and
+            // `wp_presentation::feedback` to `root_surface`).
+            let mut presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+            win.with_surfaces(|surface, _states| {
+                let id = resolve_id(surface);
+                if render_element_states.element_was_presented(id.clone()) {
+                    let mut cur = get_parent(surface);
+                    while let Some(parent) = cur {
+                        presented_via_child
+                            .entry(parent.clone())
+                            .or_insert_with(|| id.clone());
+                        cur = get_parent(&parent);
+                    }
+                }
+            });
+
+            // Pass 2: update each surface's primary scanout output, falling back to a presented
+            // child subsurface's id when the ancestor itself was occluded/culled.
+            win.with_surfaces(|surface, states| {
+                let primary_scanout_output = states
+                    .data_map
+                    .get_or_insert_threadsafe(Mutex::<PrimaryScanoutOutput>::default);
+                let mut primary_scanout_output = primary_scanout_output.lock().unwrap();
+
+                let mut id = resolve_id(surface);
+                if !render_element_states.element_was_presented(id.clone()) {
+                    if let Some(child_id) = presented_via_child.get(surface) {
+                        id = child_id.clone();
+                    }
                 }
 
                 primary_scanout_output.update_from_render_element_states(
@@ -6077,21 +6088,9 @@ impl Niri {
             let surface = layer.wl_surface();
             let is_background = layer.layer() == Layer::Background;
 
-            with_surfaces_surface_tree(surface, |surface, states| {
-                let primary_scanout_output = states
-                    .data_map
-                    .get_or_insert_threadsafe(Mutex::<PrimaryScanoutOutput>::default);
-                let mut primary_scanout_output = primary_scanout_output.lock().unwrap();
+            let resolve_layer_id = |surface: &WlSurface| {
                 let mut id = Id::from_wayland_resource(surface);
-
-                // Background layers may be invisible normally but visible through an xray
-                // background effect. Try to find it and use the xray element's id in this case.
-                //
-                // FIXME: this won't work if there's another layer of offscreen (e.g. window with
-                // an xray background during its opening animation). But hopefully with the
-                // refactor to draw background effects outside offscreens it won't be a problem.
                 if is_background && !render_element_states.element_was_presented(id.clone()) {
-                    // A layer may be present either in background or backdrop, never in both.
                     if xray_bg
                         .render_element_states()
                         .is_some_and(|s| s.element_was_presented(id.clone()))
@@ -6102,6 +6101,34 @@ impl Niri {
                         .is_some_and(|s| s.element_was_presented(id.clone()))
                     {
                         id = xray_bd.id().clone();
+                    }
+                }
+                id
+            };
+
+            let mut presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+            with_surfaces_surface_tree(surface, |surface, _states| {
+                let id = resolve_layer_id(surface);
+                if render_element_states.element_was_presented(id.clone()) {
+                    let mut cur = get_parent(surface);
+                    while let Some(parent) = cur {
+                        presented_via_child
+                            .entry(parent.clone())
+                            .or_insert_with(|| id.clone());
+                        cur = get_parent(&parent);
+                    }
+                }
+            });
+
+            with_surfaces_surface_tree(surface, |surface, states| {
+                let primary_scanout_output = states
+                    .data_map
+                    .get_or_insert_threadsafe(Mutex::<PrimaryScanoutOutput>::default);
+                let mut primary_scanout_output = primary_scanout_output.lock().unwrap();
+                let mut id = resolve_layer_id(surface);
+                if !render_element_states.element_was_presented(id.clone()) {
+                    if let Some(child_id) = presented_via_child.get(surface) {
+                        id = child_id.clone();
                     }
                 }
 
@@ -6118,11 +6145,33 @@ impl Niri {
             // Popups never go into xray buffers.
             for (popup, _) in PopupManager::popups_for_surface(surface) {
                 let surface = popup.wl_surface();
+                let mut popup_presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+                with_surfaces_surface_tree(surface, |surface, _states| {
+                    let id = Id::from_wayland_resource(surface);
+                    if render_element_states.element_was_presented(id.clone()) {
+                        let mut cur = get_parent(surface);
+                        while let Some(parent) = cur {
+                            popup_presented_via_child
+                                .entry(parent.clone())
+                                .or_insert_with(|| id.clone());
+                            cur = get_parent(&parent);
+                        }
+                    }
+                });
                 with_surfaces_surface_tree(surface, |surface, states| {
-                    update_surface_primary_scanout_output(
-                        surface,
+                    let primary_scanout_output = states
+                        .data_map
+                        .get_or_insert_threadsafe(Mutex::<PrimaryScanoutOutput>::default);
+                    let mut primary_scanout_output = primary_scanout_output.lock().unwrap();
+                    let mut id = Id::from_wayland_resource(surface);
+                    if !render_element_states.element_was_presented(id.clone()) {
+                        if let Some(child_id) = popup_presented_via_child.get(surface) {
+                            id = child_id.clone();
+                        }
+                    }
+                    primary_scanout_output.update_from_render_element_states(
+                        id,
                         output,
-                        states,
                         None,
                         render_element_states,
                         // Layer surfaces are shown only on one output at a time.
