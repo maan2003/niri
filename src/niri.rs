@@ -6037,23 +6037,27 @@ impl Niri {
                 id
             };
 
-            // Pass 1: propagate presentation from visible child subsurfaces up to their
-            // occluded ancestor container surfaces (e.g. Chromium's 1x1 `root_surface` covered
-            // by an opaque `primary_subsurface`, which attaches `wl_surface::frame` and
-            // `wp_presentation::feedback` to `root_surface`).
-            let mut presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+            // Pass 1: collect presented surfaces WITHOUT calling `get_parent()` inside
+            // `with_surfaces()` (which holds smithay's `SurfaceData` mutex and would deadlock
+            // re-entrantly!), then propagate presentation from visible child subsurfaces up to
+            // occluded ancestor container surfaces (e.g. Chromium's 1x1 `root_surface`).
+            let mut presented: Vec<(WlSurface, Id)> = Vec::new();
             win.with_surfaces(|surface, _states| {
                 let id = resolve_id(surface);
                 if render_element_states.element_was_presented(id.clone()) {
-                    let mut cur = get_parent(surface);
-                    while let Some(parent) = cur {
-                        presented_via_child
-                            .entry(parent.clone())
-                            .or_insert_with(|| id.clone());
-                        cur = get_parent(&parent);
-                    }
+                    presented.push((surface.clone(), id));
                 }
             });
+            let mut presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+            for (surface, id) in presented {
+                let mut cur = get_parent(&surface);
+                while let Some(parent) = cur {
+                    presented_via_child
+                        .entry(parent.clone())
+                        .or_insert_with(|| id.clone());
+                    cur = get_parent(&parent);
+                }
+            }
 
             // Pass 2: update each surface's primary scanout output, falling back to a presented
             // child subsurface's id when the ancestor itself was occluded/culled.
@@ -6106,19 +6110,23 @@ impl Niri {
                 id
             };
 
-            let mut presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+            let mut presented: Vec<(WlSurface, Id)> = Vec::new();
             with_surfaces_surface_tree(surface, |surface, _states| {
                 let id = resolve_layer_id(surface);
                 if render_element_states.element_was_presented(id.clone()) {
-                    let mut cur = get_parent(surface);
-                    while let Some(parent) = cur {
-                        presented_via_child
-                            .entry(parent.clone())
-                            .or_insert_with(|| id.clone());
-                        cur = get_parent(&parent);
-                    }
+                    presented.push((surface.clone(), id));
                 }
             });
+            let mut presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+            for (surface, id) in presented {
+                let mut cur = get_parent(&surface);
+                while let Some(parent) = cur {
+                    presented_via_child
+                        .entry(parent.clone())
+                        .or_insert_with(|| id.clone());
+                    cur = get_parent(&parent);
+                }
+            }
 
             with_surfaces_surface_tree(surface, |surface, states| {
                 let primary_scanout_output = states
@@ -6145,19 +6153,23 @@ impl Niri {
             // Popups never go into xray buffers.
             for (popup, _) in PopupManager::popups_for_surface(surface) {
                 let surface = popup.wl_surface();
-                let mut popup_presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+                let mut popup_presented: Vec<(WlSurface, Id)> = Vec::new();
                 with_surfaces_surface_tree(surface, |surface, _states| {
                     let id = Id::from_wayland_resource(surface);
                     if render_element_states.element_was_presented(id.clone()) {
-                        let mut cur = get_parent(surface);
-                        while let Some(parent) = cur {
-                            popup_presented_via_child
-                                .entry(parent.clone())
-                                .or_insert_with(|| id.clone());
-                            cur = get_parent(&parent);
-                        }
+                        popup_presented.push((surface.clone(), id));
                     }
                 });
+                let mut popup_presented_via_child: HashMap<WlSurface, Id> = HashMap::new();
+                for (surface, id) in popup_presented {
+                    let mut cur = get_parent(&surface);
+                    while let Some(parent) = cur {
+                        popup_presented_via_child
+                            .entry(parent.clone())
+                            .or_insert_with(|| id.clone());
+                        cur = get_parent(&parent);
+                    }
+                }
                 with_surfaces_surface_tree(surface, |surface, states| {
                     let primary_scanout_output = states
                         .data_map
